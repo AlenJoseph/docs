@@ -4,7 +4,7 @@ description: "Design from the video player to ‘42% through the course’. Head
 sidebarTitle: "1. Progress pipeline"
 ---
 
-**Voice:** Head of Engineering. They care *why*, not Flink internals yet.
+**Voice:** Head of Engineering. They care *why*, not operator names.
 
 **Time:** 15–20 minutes.
 
@@ -18,28 +18,49 @@ sidebarTitle: "1. Progress pipeline"
 
 ## Ask this first (2 min)
 
-Say these out loud before you draw:
+| Ask | If they shrug, assume |
+|-----|------------------------|
+| What is “42%”? Required items done, watch time, or last video position? | Required items + watch time rolled into a course percent |
+| How stale can the UI be? | A few seconds is OK for a progress bar |
+| Scale? | Illustrative: ~10K events/sec peak ([capacity](/docs/06-capacity)) |
+| Double complete = two rewards? | No |
+| Who reads this number? | App UI **and** copilot later |
 
-1. **What is “progress”?** Percent of required items? Watch time? Last position?
-2. **How fresh?** Same second as play, or a few seconds late is OK?
-3. **Scale?** (Use our numbers: ~10K events/sec at peak — say they are *illustrative*.)
-4. **If we count a video twice, is that bad?** (Yes — rewards.)
-5. **Who reads this?** UI badge and later the copilot — both need a fast “where is she now?”
-
-If they shrug: *“I’ll assume progress is derived from events, a few seconds lag is OK, no double rewards.”*
+Do **not** draw until you have those five.
 
 ---
 
-## Say this out loud
+## 15-minute script
 
-**Situation:** Priya hits play. We get lots of small facts (started, heartbeats, paused, completed).  
-**Constraint:** We cannot treat one database row as the only truth — we must replay if processing dies.  
-**Decision:** Player → API → **Kafka** (keep the facts, in order per learner) → **Flink** (turn facts into “42%”) → **Postgres** (the number the UI reads).  
-**Trade-off:** More moving parts than `UPDATE learners SET progress=42`.  
-**Failure:** Flink dies — facts still in Kafka, we catch up.  
-**Measure later:** consumer lag, sink errors.
+**Minutes 0–2 — clarify** (table above).
 
-One sentence they want: *“Progress is not stored as the source of truth. Events are. Progress is a projection.”*
+**Minutes 2–6 — happy path**
+
+Priya hits play. The player does **not** write “42%” into a database. It sends **facts**: started, heartbeats (`VIDEO_PROGRESS` at 342 seconds), paused, resumed, completed.
+
+- **API:** “Is she enrolled?” That answer lives in **Postgres catalog**. Then the API **publishes** the fact to Kafka. Two different jobs: command vs event.
+- **Kafka:** Durable log. Partition key `learner_id` so her events stay in order.
+- **Flink:** Calculator. Turns many facts into one row: watch time, videos completed, ~42%.
+- **Postgres learner state:** The **report card** the UI reads. Fast. Not the history.
+
+Say this sentence: *“Events are the source of truth. Progress is a projection.”*
+
+**Minutes 6–10 — why not `UPDATE progress = 42` in the API**
+
+| If the API writes 42% directly | What breaks |
+|--------------------------------|-------------|
+| Process crashes after video complete, before the write | She rewatches, or we lose the complete |
+| We need Neo4j + analytics + copilot later | Fan-out bolted onto the request path |
+| Heartbeats every 5 seconds | OLTP database mixed with a firehose |
+| We ship a bug in percent math | Cannot rebuild from history |
+
+**Minutes 10–13 — one failure**
+
+Flink dies. Player still works. Events sit in Kafka. UI shows **old** 42% until catch-up. Nothing in the log is deleted. Point at [Mock 6](/mocks/06-failures).
+
+**Minutes 13–15 — how you know it works**
+
+Consumer lag, Flink checkpoints succeeding, sink errors = 0. Don’t invent a 12-panel Grafana yet.
 
 ---
 
@@ -52,52 +73,65 @@ flowchart LR
   API --> Kafka[Kafka_learning_events]
   Kafka --> Flink[Flink]
   Flink --> State[Postgres_learner_state]
-  State --> UI[UI_shows_42_percent]
+  State --> UI[UI_42_percent]
+  State --> Copilot[Copilot_later]
 ```
 
-Walk the boxes:
-
-| Box | One sentence |
-|-----|----------------|
-| Player | Sends named events (`VIDEO_STARTED`, `VIDEO_PROGRESS`, `VIDEO_COMPLETED`) |
-| API | Checks she’s allowed, writes enrollment to Postgres, **publishes** events to Kafka |
-| Kafka | Remembers the facts, **in order for Priya** (`learner_id`) |
-| Flink | Adds watch time, marks video done, computes ~42% |
-| Postgres state | Fast read: “Priya, intro-biology, 42%” |
-
-**Why not simpler:** API writes 42% straight to Postgres.
-
-- Crash mid-write → half-updated
-- Cannot replay
-- Hard to also feed Neo4j / copilot later
+| Box | In | Out |
+|-----|----|-----|
+| Player | Taps | Named events |
+| API | HTTP | Catalog writes + Kafka messages |
+| Catalog Postgres | Enroll / course list | “Is she allowed?” |
+| Kafka | Events | Ordered stream for Priya |
+| Flink | Stream | Upserts to learner state |
+| Learner-state Postgres | Flink | UI + copilot reads |
 
 ---
 
 ## They will push you
 
 <AccordionGroup>
-  <Accordion title="Why not just UPDATE the row in the API?">
-    Because the API is a bad place for “sum all watch time, ignore duplicates, handle late heartbeats.” Kafka keeps facts. Flink derives. Postgres is the cache of “now.”
+  <Accordion title="Can’t the player write to Kafka directly?">
+    Then every phone is a producer with your cluster credentials. No auth, no schema check, easy to spoof `learner_id`. API is the trust boundary. Browser/SDK → HTTPS → API → Kafka.
   </Accordion>
-  <Accordion title="The UI is 10 seconds behind. Is that OK?">
-    For a progress bar, yes. Say it. If they wanted “next video in 100ms,” that’s a different design (cache, not this mock).
+  <Accordion title="Two writes: catalog and Kafka. What if Kafka publish fails after enroll?">
+    Enrollment is a **command** (she is in the course). The watch event is a **fact**. If Kafka is down, return 503 on *play events*, don’t pretend the video was recorded. Don’t use DB transactions across Kafka without an outbox. For the interview: “I’d use an outbox or retry with idempotent `event_id` so we don’t double-publish.”
   </Accordion>
-  <Accordion title="Where does Neo4j fit?">
-    Not in V1 of this answer. “Completed video” can become a graph edge in V2. Don’t boil the ocean in minute 5.
+  <Accordion title="The UI must show the scrubber position instantly">
+    That’s **local player state**, not the pipeline. Don’t wait for Flink to move the playhead. Pipeline is for durable progress, streaks, copilot, rewards.
   </Accordion>
-  <Accordion title="How do you not double-count complete?">
-    Every event has `event_id`. Flink remembers processed ids. Same complete twice → one reward. Point at [Mock 7](/mocks/07-duplicates-late).
+  <Accordion title="How is 42% computed?">
+    Be concrete: e.g. required items = 10 videos + 2 quizzes; she finished 4 videos and none of the quizzes → 4/12 ≈ 33%, plus partial watch on video 5 → ~42%. **Say the formula is a product choice** Flink applies the same way every time. Don’t invent ML here.
+  </Accordion>
+  <Accordion title="Why Flink, not a Kafka consumer in the API language?">
+    You *can* write a consumer. Flink buys you keyed state, event time, checkpoints, backpressure. That’s the job. If they use Flink in the JD, name it. If they don’t: “a stateful stream processor — I’d pick Flink here.”
+  </Accordion>
+  <Accordion title="Where do rewards land?">
+    Same Flink job, **after** complete is accepted, write reward with a unique key (learner + video + type). Not in the API on click. See [Mock 7](/mocks/07-duplicates-late).
+  </Accordion>
+  <Accordion title="Do we need Redis?">
+    Not for V1. Postgres is enough for “read Priya’s row.” Redis if p99 on that read blows up. Don’t add a cache in minute 3.
+  </Accordion>
+  <Accordion title="Multi-region? 50 data centers?">
+    Out of scope for this board. “I’d start with one region, pin a learner’s events to one key, revisit geo when lag from India is a measured problem.”
+  </Accordion>
+  <Accordion title="Schema changes — we add VIDEO_SEEKED">
+    Additive field on the same envelope. Old Flink ignores unknown types or passes through. Don’t make a new topic for each type ([Mock 2](/mocks/02-kafka)).
   </Accordion>
 </AccordionGroup>
 
 ---
 
+## Land this sentence
+
+> “The player emits facts; Kafka remembers them; Flink computes 42%; Postgres is what the UI reads. If Flink dies, we catch up — we don’t invent progress in the API.”
+
 ## Weak vs strong
 
 | Weak | Strong |
 |------|--------|
-| “We put it in a database” | “Facts in Kafka, **derived** percent in Postgres” |
-| Draws 12 boxes immediately | Three boxes, then adds Kafka when they ask “what if Flink dies?” |
-| Never mentions order | “Same learner, one Kafka partition, so started comes before completed” |
+| Draws 15 boxes in minute 1 | Three boxes, then Kafka when they ask about crash |
+| “We’ll use microservices” | Names **command vs event** |
+| Never says who writes 42% | “Only Flink writes learner_state” |
 
 **Read next:** [End to end](/docs/00-end-to-end) · [Requirements](/docs/02-requirements)

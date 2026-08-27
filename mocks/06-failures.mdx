@@ -4,7 +4,7 @@ description: "What Priya sees. What we did not lose. Staff engineer."
 sidebarTitle: "6. Failures"
 ---
 
-**Voice:** Staff. They want a calm incident story, not “Kubernetes will fix it.”
+**Voice:** Staff. They want a timeline, not “HA Kubernetes.”
 
 **Time:** 15–20 minutes.
 
@@ -18,47 +18,65 @@ sidebarTitle: "6. Failures"
 
 ## Ask this first
 
-1. Is the **API** still up? *(Assume yes — she can still play.)*
-2. Is **Kafka** still up? *(Assume yes — that’s the point.)*
-3. Catalog Postgres vs **state** Postgres — same box or two? *(You can split; say state is the one that’s 503.)*
+| Ask | Assume |
+|-----|--------|
+| API still up? | Yes |
+| Kafka still up? | Yes |
+| Catalog Postgres vs **state** Postgres | State is 503; catalog may still answer enrollment |
+| Checkpoint interval? | Example 10s — last good snapshot ≤10s before death, plus uncommitted work replayed from Kafka |
 
 ---
 
-## Say this out loud
+## 15-minute script
 
-**Part A — Flink dead**
+Draw a **timeline**.
 
-- Player → API → Kafka **still works**. New events pile up in Kafka.
-- UI progress **freezes** on old Postgres numbers (or shows stale).
-- We did **not** lose the 8 minutes of watching. It is in Kafka.
-- Flink comes back, loads **checkpoint** (last saved calculator memory + Kafka offset), plays catch-up.
+**T+0–8 min — Flink dead, Kafka alive**
 
-**Part B — Postgres state 503**
+- Play, pause, complete still **HTTP 200** if API → Kafka works.
+- Learner-state Postgres **unchanged**. Progress bar **stale** (still 40% while she finished a video).
+- **Not lost:** every event sitting in Kafka for those 8 minutes.
 
-- Flink must **not** throw events away. It retries / backs up (backpressure). Kafka keeps them.
-- UI: stale or error on the progress widget. Playing can still work if catalog is up.
+**T+8 — Flink back**
 
-**Never say:** “We lose those events.” That’s the fail.
+- Restore checkpoint: keyed state + last Kafka offsets.
+- Replay the gap. Postgres rows catch up. Bar jumps to 42%.
+- Duplicates possible → idempotent sinks ([Mock 7](/mocks/07-duplicates-late)).
+
+**Then Postgres state 503**
+
+- Flink sink fails. **Do not** advance as if writes succeeded and drop the events.
+- Backpressure: Flink slows, Kafka lag grows. That’s OK. Lag is visible ([Mock 9](/mocks/09-observability)).
+- Priya: player OK; progress widget error or stale.
+- When Postgres returns: drain lag, upserts replay, `event_id` prevents double XP.
+
+**What we did lose if we’re sloppy:** events past **retention**, or a sink that acks Kafka and skips the DB.
 
 ---
 
 ## Draw this
 
 ```mermaid
-flowchart TB
-  subgraph still_ok [Still_ok]
-    Player --> API
-    API --> Kafka
-  end
-  subgraph broken [Broken]
-    FlinkX[Flink_down]
-    PGX[Postgres_state_503]
-  end
-  Kafka -.->|waiting| FlinkX
-  FlinkX -.->|cannot_write| PGX
-  Kafka --> FlinkUp[Flink_restart]
-  CP[Checkpoint] --> FlinkUp
-  FlinkUp --> PGUp[Postgres_back]
+sequenceDiagram
+  participant P as Priya
+  participant API
+  participant K as Kafka
+  participant F as Flink
+  participant PG as Postgres_state
+
+  Note over F: dead 8 minutes
+  P->>API: VIDEO_COMPLETED
+  API->>K: append
+  Note over PG: still old 40 percent
+  Note over F: restart restore checkpoint
+  K->>F: replay gap
+  F->>PG: upsert 42 percent
+
+  Note over PG: 503
+  F->>PG: sink fail
+  Note over K: lag grows events kept
+  PG->>F: back
+  F->>PG: drain idempotent
 ```
 
 ---
@@ -66,24 +84,47 @@ flowchart TB
 ## They will push you
 
 <AccordionGroup>
-  <Accordion title="Kafka retention is 24 hours and we were down 2 days">
-    Then we **can** lose facts. Say retention must be longer than worst recovery + debugging. That’s a product/ops choice.
+  <Accordion title="RPO / RTO in one sentence">
+    RPO (data loss): **near-zero** for facts if Kafka retained the gap. RTO (how long stale UI): 8 min + replay time (function of lag and sink speed). Checkpoint age adds a little replay even after process death.
   </Accordion>
-  <Accordion title="Exactly-once?">
-    For this POC: **at-least-once + don’t double-count in Postgres** (`event_id`). Full exactly-once is a longer story (transactions). Don’t fake it.
+  <Accordion title="Checkpoint was 2 minutes old">
+    Those 2 minutes of **in-flight keyed state** might be recomputed from Kafka. That’s why the source must be replayable. If you also lost Kafka, you’re in a different disaster.
   </Accordion>
-  <Accordion title="Should the API write progress as a backup?">
-    That’s two writers. You’ll get forks. Better a **read-your-writes cache** later — not dual-write in the incident.
+  <Accordion title="Split brain: two Flink jobs">
+    One job, one consumer group. Two jobs = duplicate processing. Kubernetes replica=1 for the job (or a proper HA JobManager, still **one** processing pipeline).
+  </Accordion>
+  <Accordion title="Kafka disk full during the 8 minutes">
+    Producers fail. Now we **do** lose new facts if the API doesn’t retry/outbox. That’s why disk alerts matter more than CPU.
+  </Accordion>
+  <Accordion title="Should the API write Postgres as backup?">
+    Two writers. You’ll merge nightmares. Keep API → Kafka only for activity. Cache at the edge if you must show *something*, labeled stale.
+  </Accordion>
+  <Accordion title="User refreshes and sees a jump from 40% to 42%">
+    Acceptable. Better than lying that complete never happened. If jumps upset PMs, animate or “progress updating…”
+  </Accordion>
+  <Accordion title="Neo4j down, Postgres up">
+    Progress bar lives. Copilot graph tool degrades. Don’t fail the whole Flink job unless you chose “all sinks or none.” Call the choice.
+  </Accordion>
+  <Accordion title="How long to replay 8 minutes at 10K/sec?">
+    8×60×10K = 4.8M events. If catch-up is 30K/sec, ~2.5 min extra. **Order-of-magnitude** is the point. Size catch-up capacity > peak, or 9am + recovery stacks.
+  </Accordion>
+  <Accordion title="Runbook first command">
+    Flink UI: job running? last checkpoint? Then Kafka lag. Then sink exceptions. Don’t start with kubectl logs on a random pod.
   </Accordion>
 </AccordionGroup>
 
 ---
 
+## Land this sentence
+
+> “She may see a stale bar. She does not lose the video complete — it’s in Kafka. I will not dual-write from the API to ‘help.’”
+
 ## Weak vs strong
 
 | Weak | Strong |
 |------|--------|
-| “Everything is down” | Splits **ingest** (Kafka) vs **projection** (Flink/Postgres) |
-| “We lose data” | “UI stale; **log** still has the truth” |
+| “K8s will reschedule it” | Timeline: ingest vs projection |
+| “We lose those 8 minutes” | “UI stale, log complete” |
+| No replay math | Rough 4.8M events catch-up |
 
 **Read next:** [Reliability](/docs/07-reliability)

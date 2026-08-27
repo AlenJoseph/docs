@@ -1,10 +1,10 @@
 ---
 title: "Mock 3 — The Flink job"
-description: "What goes in, what stays in Flink state, what is written to Postgres. Staff engineer."
+description: "Inputs, keyed state, sinks, checkpoints. Staff engineer."
 sidebarTitle: "3. Flink job"
 ---
 
-**Voice:** Staff. They want you to separate **Flink’s memory/disk state** from **Postgres**.
+**Voice:** Staff. They will mix up **Flink state** and **Postgres**. Untangle that first.
 
 **Time:** 15–20 minutes.
 
@@ -18,20 +18,36 @@ sidebarTitle: "3. Flink job"
 
 ## Ask this first
 
-1. At-least-once or exactly-once to Postgres? *(POC: at-least-once **plus** idempotent writes — simpler to explain.)*
-2. Do we window (e.g. 5-second buckets) or update on every event? *(Heartbeats: maybe aggregate; completes: immediately.)*
-3. Event time or processing time? *(Event time — when Priya watched, not when Kafka delivered.)*
+| Ask | Assume |
+|-----|--------|
+| At-least-once or exactly-once to Postgres? | At-least-once + **idempotent upserts** for the POC |
+| Update on every heartbeat or every few seconds? | Fold heartbeats; flush on pause/complete immediately |
+| Event time or processing time? | Event time |
+| One job or many? | One job, several sinks (Postgres, later Neo4j) |
 
 ---
 
-## Say this out loud
+## 15-minute script
 
-Kafka is the **inbox**. Flink is the **calculator**. Postgres is the **report card**.
+**Inbox:** Kafka `learning.events`.  
+**Key:** `keyBy(learner_id)` — matches Kafka, so one learner is one operator subtask.
 
-- **Input:** `learning.events`, keyed by `learner_id` (same as Kafka).
-- **Inside Flink:** small running totals per learner (watch time, last position) in **keyed state** (often RocksDB on disk if it gets big).
-- **Output:** upsert one row per (learner, course) in Postgres. Graph edges later.
-- **Checkpoint:** snapshot of that Flink state + “how far we read Kafka.” If the job dies, restore and continue. **Facts are not lost** if Kafka still has them.
+**Logic (keep it dumb and clear):**
+
+1. Parse and drop poison to a side output.
+2. If `VIDEO_PROGRESS`: add delta watch time, store `max(position)`.
+3. If `VIDEO_COMPLETED`: mark video done, maybe emit reward key.
+4. If quiz events: update score / attempt.
+5. Recompute course percent from the same rules as Mock 1.
+6. **Sink:** upsert `learner_course_state`. Insert `processed_events(event_id)` first or in the same transaction-ish pattern so retries don’t double rewards.
+
+**Flink keyed state (RocksDB in prod):** the scratchpad — current watch time, which videos are done — so you don’t reread Kafka from day 0 on every event.
+
+**Postgres:** what the product reads. If you restart Flink, you **restore keyed state from checkpoint**, not from Postgres. Postgres might be slightly behind; catch-up fixes it.
+
+**Checkpoint:** barrier through the job → snapshot state + Kafka offsets → S3 (or disk in compose). If the process dies, restore snapshot, continue from those offsets. Kafka still has the rest.
+
+**Watermarks:** `event timestamp - allowed lateness`. Idle partitions need `withIdleness` or time never advances ([Mock 7](/mocks/07-duplicates-late)).
 
 ---
 
@@ -39,49 +55,69 @@ Kafka is the **inbox**. Flink is the **calculator**. Postgres is the **report ca
 
 ```mermaid
 flowchart TB
-  K[Kafka] --> S[Source]
-  S --> Key[keyBy_learner_id]
-  Key --> Logic[Update_running_totals]
-  Logic --> Rocks[Flink_keyed_state]
-  Logic --> PG[Sink_Postgres_upsert]
-  Logic --> Neo[Sink_Neo4j_optional_V2]
-  CP[Checkpoint] -.-> Rocks
-  CP -.-> S
+  K[Kafka] --> Src[Flink_source]
+  Src --> Parse[Parse_validate]
+  Parse --> Key[keyBy_learner_id]
+  Key --> St[Keyed_state_RocksDB]
+  St --> SinkPG[Upsert_Postgres]
+  St --> SinkNeo[Neo4j_V2]
+  CP[Checkpoint_to_S3] -.-> St
+  CP -.-> Src
 ```
 
-**RocksDB / Flink state vs Postgres — say this slowly:**
-
-| Place | Holds | If Flink restarts |
-|-------|--------|-------------------|
-| **Flink state** | Scratchpad to compute the next percent | Restored from **checkpoint** |
-| **Postgres** | What the app reads | Stays; Flink may rewrite the same row (idempotent) |
-
-Flink state is **not** the product database. It’s how the job thinks.
+| Place | Role | Survives process death? |
+|-------|------|-------------------------|
+| Kafka | Facts | Yes (until retention) |
+| Checkpoint | Calculator memory + offsets | Yes if uploaded |
+| RocksDB local | Fast state for the running task | No — that’s why checkpoints exist |
+| Postgres | Serving layer | Yes, but it is a **projection** |
 
 ---
 
 ## They will push you
 
 <AccordionGroup>
-  <Accordion title="Why not compute progress in the API?">
-    API request is gone in 50ms. Late events, retries, windows need a **streaming** job.
+  <Accordion title="Why not compute in Spark every 5 minutes?">
+    Fine for daily email. Bad for “I just finished the video, show 42% and unlock the quiz” on a product SLA of seconds. Streaming vs batch is the requirement, not fashion.
   </Accordion>
-  <Accordion title="Checkpoint every 10 seconds — too much? Too little?">
-    More often = more I/O, faster recovery. Less often = longer catch-up. Pick a number, say you’d **measure** recovery time.
+  <Accordion title="Parallelism 100, 12 Kafka partitions">
+    Source parallelism is capped by 12. Extra operators can be higher, but you won’t read faster than 12. Increase partitions first.
   </Accordion>
-  <Accordion title="Heap state vs RocksDB">
-    Heap = simple, dies if state is huge. RocksDB = large keyed state on disk. For “millions of learners,” lean RocksDB. For a tiny POC, heap is fine — **say the POC vs prod difference**.
+  <Accordion title="Checkpoint timeout / GC pause">
+    Huge heap → long GC → checkpoint fails → restart loop. Smaller heap + RocksDB, or a low-pause GC. Don’t “just increase timeout” forever.
+  </Accordion>
+  <Accordion title="Savepoint vs checkpoint">
+    Checkpoint = automatic recovery. Savepoint = versioned, operator-change, deploy. Use savepoints for **compatible upgrades**.
+  </Accordion>
+  <Accordion title="Two sinks: Postgres OK, Neo4j down">
+    Don’t lose the Kafka offset past the failed sink unless you accept drift. Options: fail the checkpoint (job slows/stops — safe), or write Neo4j async with a retry topic (more moving parts). For interview: “I’d fail the sink and backpressure so we don’t ack Kafka past a partial write — or use a two-phase pattern. I would not silently skip Neo4j.”
+  </Accordion>
+  <Accordion title="Async I/O to a metadata service">
+    Timeout, cache (Redis/local), capacity. One slow HTTP in the hot path will backpressure the whole key. Cache lesson duration. Don’t call Neo4j on every heartbeat.
+  </Accordion>
+  <Accordion title="Exactly-once with Postgres">
+    Need replayable source + checkpointing + **idempotent or transactional** sink. Unique `event_id` is the POC. JDBC XA / Kafka transactions if they want the textbook Flink story — name the cost (~extra latency).
+  </Accordion>
+  <Accordion title="State TTL">
+    Drop keyed state for learners idle 90 days so RocksDB doesn’t grow forever. They can rebuild from Kafka if they come back within retention; if not, progress starts from Postgres snapshot — **say the product rule**.
+  </Accordion>
+  <Accordion title="Why not ksqlDB / Kafka Streams?">
+    Fine for simpler jobs. Flink is what the JD asked; windows, event time, large keyed state are the reasons.
   </Accordion>
 </AccordionGroup>
 
 ---
 
+## Land this sentence
+
+> “Flink is the calculator with checkpoints. Postgres is the report card. Kafka is the notebook we can re-read. I never treat Flink RAM as the product database.”
+
 ## Weak vs strong
 
 | Weak | Strong |
 |------|--------|
-| “Flink stores the learners” | “Flink **computes**; Postgres **serves** the current percent” |
-| Skips checkpoints | “Checkpoint = state + Kafka offset. Replay the rest” |
-| Processing time only | “Event time, because packets arrive late” |
+| “Flink stores users” | Separates **keyed state** vs **serving DB** |
+| Processing-time windows only | Event time + idle watermarks |
+| One giant `map` | Parse, key, update state, idempotent sink |
 
 **Read next:** [Architecture](/docs/04-architecture) · [Reliability](/docs/07-reliability)

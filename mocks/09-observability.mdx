@@ -4,7 +4,7 @@ description: "What you show in the interview. What you alert on. Head of Enginee
 sidebarTitle: "9. Observability"
 ---
 
-**Voice:** Head of Engineering. Terraform files with no graphs will annoy them.
+**Voice:** Head of Engineering. They want **proof**, not a vendor logo.
 
 **Time:** 15–20 minutes.
 
@@ -18,77 +18,108 @@ sidebarTitle: "9. Observability"
 
 ## Ask this first
 
-1. Audience: **you** debugging, or **exec** “is learning down”? *(Have both: one ops board, one simple red/green.)*
-2. Do we have tracing yet? *(POC: metrics first, traces on the API and copilot.)*
+| Ask | Assume |
+|-----|--------|
+| Interview screen share vs 24/7 ops? | Four-panel **interview** board + a few drill-downs |
+| SLO for progress freshness? | e.g. 99% of completes in Postgres within 15s at peak |
+| Who gets paged? | On-call, not the CEO, unless the bar is stuck globally |
 
 ---
 
-## Say this out loud
+## 15-minute script
 
-If you cannot **see** lag, checkpoints, and errors, you don’t have a streaming system — you have hope.
+**Interview board (four panels):**
 
-**Four rows on the board:**
+1. **Kafka consumer lag** — are we behind?
+2. **Flink last checkpoint age + failures** — can we recover?
+3. **Sink errors** (Postgres) — are we dropping writes?
+4. **API p99 + 5xx** — do users feel it?
 
-1. **Kafka** — are we falling behind?
-2. **Flink** — is the job alive and keeping up?
-3. **Postgres** — can we write/read state?
-4. **API / copilot** — user pain and AI cost
+**Page me when:** lag is high **and not falling** for N minutes; checkpoints failing; sink error rate; API 5xx.
 
-Alert on **user-facing or catch-up risk**, not on every CPU blip.
+**Do not page** on CPU 70% or a single slow query.
+
+**Skew panel** (fifth, if they ask): p99 vs median Flink busy-time. Hot partition: average lag looks OK, **one** task drowning.
+
+**AI row** (small): copilot QPS, latency, token cost, error/fallback. Separate from 10K event/sec.
+
+**Traces:** API request id → produce to Kafka (optional). Don’t promise full Flink tracing on day 1.
+
+**Logs:** after metrics tell you *which* hop. Search `event_id` / `learner_id` for one Priya incident.
 
 ---
 
 ## Draw this
 
 ```mermaid
-flowchart LR
-  subgraph board [Dashboard]
-    K[Kafka_lag]
-    F[Flink_checkpoints]
-    P[Postgres]
-    A[API_and_AI]
+flowchart TB
+  subgraph interview [Four_panels]
+    Lag[Lag]
+    CP[Checkpoints]
+    Sink[Sink_errors]
+    API[API_p99]
   end
-  Kafka --> K
-  Flink --> F
-  PG[Postgres] --> P
-  API --> A
+  subgraph drill [If_red]
+    Skew[Per_task_skew]
+    FlinkUI[Flink_backpressure]
+    SlowSQL[PG_slow_queries]
+  end
+  Lag --> Skew
+  CP --> FlinkUI
+  Sink --> SlowSQL
 ```
 
-**Put these numbers (simple)**
-
-| Area | Show | Page me when |
-|------|------|----------------|
-| Kafka | Consumer **lag** (how far behind), messages/sec | Lag high and **not draining** |
-| Flink | Records/sec, **checkpoint fail/time**, backpressure, restarts | Checkpoints failing; job restart loop |
-| Postgres | Connections, slow queries, sink errors | Sink errors or lock pileup |
-| API | RPS, p95/p99, 5xx | 5xx or p99 blow-up |
-| AI | Requests, latency, **tokens/cost**, errors | Cost spike or error rate |
-
-**Skew:** one Flink task 10× busier (hot partition). Average lag looks fine. Show **per-task** or p99 vs median.
+| Signal | Meaning | Alert |
+|--------|---------|--------|
+| Lag increasing | Consume slower than produce | If 5–10 min and slope up |
+| Checkpoint fail | Recovery story broken | Immediately if repeated |
+| Sink exceptions | Projection lying | Immediately |
+| API 5xx | Can’t even record facts | Immediately |
+| Copilot cost 10× | Loop or abuse | Daily budget + spike |
 
 ---
 
 ## They will push you
 
 <AccordionGroup>
-  <Accordion title="That’s too many graphs">
-    Interview board: **lag, last checkpoint, API p99, copilot errors**. Four panels. The rest is drill-down.
+  <Accordion title="Lag is 2 million messages. Panic?">
+    First: is it **draining**? Catch-up after deploy can look scary and be healthy. Panic if produce rate > consume rate **steady**.
   </Accordion>
-  <Accordion title="Logs instead?">
-    Logs tell you **why** after you know **what**. Metrics first for streaming.
+  <Accordion title="Which lag? Kafka offset vs Flink watermark lag">
+    Both. Offset lag = not read yet. Watermark lag = event time stuck (idle partition, bad timestamps). Different fixes ([Mock 7](/mocks/07-duplicates-late)).
   </Accordion>
-  <Accordion title="OpenTelemetry everywhere on day 1">
-    Trace the API and copilot first. Flink has its own metrics. Don’t boil the ocean in V1.
+  <Accordion title="SLO: 15s to Postgres. How measured?">
+    Emit `completed_at` in the event, store `projected_at` in Postgres, histogram the diff. Or a synthetic learner every minute. Don’t use “I looked at Grafana and it felt fine.”
+  </Accordion>
+  <Accordion title="Too many alerts, team ignores them">
+    Three pages: lag-not-draining, checkpoint fail, API 5xx. Everything else is dashboard-only until you prove it predicts those three.
+  </Accordion>
+  <Accordion title="OpenTelemetry everywhere">
+    Start: API spans. Then producer. Flink metrics API is already there. Don’t block V1 on a perfect trace graph.
+  </Accordion>
+  <Accordion title="Show the 9am herd on the board">
+    Events/sec panel with yesterday overlay. Capacity mock becomes visible. That’s how you **use** Mock 8 in the room.
+  </Accordion>
+  <Accordion title="Business metric?">
+    Completes/min, copilot questions/min. If completes drop but lag is 0, it’s a **client** bug, not Flink. Golden signals of the pipeline vs product.
+  </Accordion>
+  <Accordion title="Who owns the board?">
+    The team that owns the Flink job. Not “platform” only. You should be able to narrate every panel.
   </Accordion>
 </AccordionGroup>
 
 ---
 
+## Land this sentence
+
+> “Four numbers: lag, checkpoint, sink errors, API p99. I page on ‘not catching up,’ not on CPU.”
+
 ## Weak vs strong
 
 | Weak | Strong |
 |------|--------|
-| “We’ll add Datadog” | Names **lag** and **checkpoint failure** |
-| Alerts on CPU | Alerts on **lag not catching up** |
+| “We’ll add Datadog” | Names the **four panels** |
+| Alert on everything | Three pages that mean user or data risk |
+| Only logs | Metrics first, logs to explain |
 
-**Read next:** [Architecture — versions](/docs/04-architecture) (observability is V4)
+**Read next:** [Architecture V4](/docs/04-architecture)

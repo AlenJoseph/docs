@@ -4,7 +4,7 @@ description: "Two databases on purpose. Not two sources of truth. Head of Engine
 sidebarTitle: "4. Two stores"
 ---
 
-**Voice:** Head of Engineering. They hate “we used Neo4j because it’s cool.”
+**Voice:** Head of Engineering. “Cool graph” is a failing answer.
 
 **Time:** 15–20 minutes.
 
@@ -18,24 +18,34 @@ sidebarTitle: "4. Two stores"
 
 ## Ask this first
 
-1. What question does each store answer in **one sentence**?
-2. Who is allowed to **write** learner progress? *(Only Flink, for derived state.)*
-3. What is the real source of “what happened”? *(Kafka events.)*
+| Ask | Assume |
+|-----|--------|
+| What question does each answer in one sentence? | See table below |
+| Who writes Priya’s 42%? | **Only Flink** |
+| What is the log of what happened? | Kafka |
+| Who writes “chlorophyll before light-dependent”? | Curriculum / content team (slow-changing), not the player |
 
 ---
 
-## Say this out loud
+## 15-minute script
 
-We do **not** store the same fact in two places as authority.
+**One source of truth for “what Priya did”:** the event log.
 
-- **Kafka** = what happened (the log).
-- **Postgres** = **numbers for now**: 42%, 68% quiz, streak, last active. Good at rows and `SELECT`.
-- **Neo4j** = **links**: Priya completed this video, struggles with this concept, chlorophyll is required **before** light-dependent reactions. Good at “walk the graph.”
+**Two projections** for two *shapes* of question:
 
-If they disagree, rebuild from Kafka (within retention). Postgres and Neo4j are **projections**.
+| Question | Store | Why |
+|----------|--------|-----|
+| What % is she on *right now*? Last quiz score? Streak? | **Postgres** | One row, indexes, transactions, boring SQL |
+| What did she complete? What does she struggle with? What must she learn *before* chlorophyll? | **Neo4j** | Multi-hop links |
+| What does the lesson *say*? | **RAG / files** | Text, not a graph, not a percent |
 
-**SQL is a bad shape** for “what must I learn before chlorophyll?”  
-**A graph is a bad shape** for “course_progress = 42.”
+If Flink is the **only** writer of derived learner data, the two stores don’t “argue.” They lag together and can be rebuilt.
+
+**Don’t:** API writes 42% to Postgres **and** a `COMPLETED` edge to Neo4j. That’s two writers → drift.
+
+**Do:** Same Flink job, two sinks, same `event_id` idempotency.
+
+Curated edges (`PREREQUISITE_OF`, `TAUGHT_BY`) are **content**, like a CMS. They change rarely. Flink writes **activity** edges (`COMPLETED`, `STRUGGLES_WITH`).
 
 ---
 
@@ -45,45 +55,64 @@ If they disagree, rebuild from Kafka (within retention). Postgres and Neo4j are 
 flowchart TB
   Kafka[Kafka_facts]
   Kafka --> Flink
-  Flink --> PG["Postgres: 42 percent, score 68"]
-  Flink --> Neo["Neo4j: COMPLETED, STRUGGLES_WITH"]
+  Flink --> PG["Postgres: 42 percent, 68 percent quiz"]
+  Flink --> NeoAct["Neo4j activity: COMPLETED STRUGGLES"]
+  CMS[Curriculum] --> NeoCur["Neo4j curriculum: PREREQUISITE TAUGHT_BY"]
   PG --> Copilot
-  Neo --> Copilot
+  NeoAct --> Copilot
+  NeoCur --> Copilot
   RAG[Lesson_text] --> Copilot
 ```
 
-**Who writes / who reads**
+**Tables / graph (sketch only)**
 
-| Store | Writes | Reads |
-|-------|--------|--------|
-| Catalog Postgres | API (enroll, courses) | App |
-| Learner-state Postgres | **Flink only** | App + copilot |
-| Neo4j | Flink + people who curate “chlorophyll → next concept” | Copilot |
-| Kafka | API | Flink |
+Postgres: `learner_course_state(learner_id, course_id, progress_percent, last_quiz_score, …)` PK `(learner_id, course_id)`.
+
+Neo4j: `(Learner)-[:COMPLETED]->(Video)`, `(Learner)-[:STRUGGLES_WITH]->(Concept)`, `(Concept)-[:PREREQUISITE_OF]->(Concept)`.
 
 ---
 
 ## They will push you
 
 <AccordionGroup>
-  <Accordion title="Why not put progress in Neo4j too?">
-    You can. It’s awkward. Percents, scores, “update this one row a thousand times a day” is Postgres work.
+  <Accordion title="Just use Postgres recursive CTEs for prerequisites">
+    Works for 2 hops and a demo. Painful for “paths, similar concepts, struggle neighborhoods.” Graph is the honest model. If the company has no Neo4j ops, say you’d start with SQL and **budget the rewrite** when queries get ugly — don’t die on the hill in a shop with zero graph skill.
   </Accordion>
-  <Accordion title="Why not put prerequisites in SQL?">
-    You can, with join tables. After three hops (“A before B before C”) the query gets ugly. Graph is the honest tool.
+  <Accordion title="Just use Neo4j for the percent too">
+    You can store a property `progress: 42`. You’ll fight high-churn writes, reporting, backups, hiring. Percents belong in a row store.
   </Accordion>
-  <Accordion title="They drift apart">
-    Same Flink job writes both. Idempotent keys. If drift happens, replay. Don’t have the API write one and Flink write the other.
+  <Accordion title="They drifted: Postgres 42%, graph missing COMPLETED">
+    Bug in one sink. Replay from Kafka. Don’t “fix” by writing from the API. Metric: count completes in both stores per hour, alert on mismatch.
+  </Accordion>
+  <Accordion title="Transactions across Postgres and Neo4j">
+    There is no cheap distributed transaction. Pattern: write Kafka (truth) → Flink → both sinks with retries. Accept brief lag. For rewards money, keep money in Postgres only.
+  </Accordion>
+  <Accordion title="Read path for the app course page">
+    App reads **Postgres only** for the bar. Don’t add a Neo4j hop on every page load. Graph is for copilot, recommendations, curriculum tools.
+  </Accordion>
+  <Accordion title="PII in the graph">
+    `learner_id` is enough. Don’t put email in Neo4j if you don’t need it. Forget-me-user: delete node + edges, same as SQL row, driven from a forget event.
+  </Accordion>
+  <Accordion title="Why not a knowledge graph in the vector DB?">
+    Embeddings find **similar text**. They don’t encode “A is required before B” reliably. That’s a typed edge.
+  </Accordion>
+  <Accordion title="When is V2 (Neo4j) worth it?">
+    When the copilot must answer “what should I learn first?” If the POC is only a progress bar, Neo4j can wait. Be honest — that’s senior.
   </Accordion>
 </AccordionGroup>
 
 ---
 
+## Land this sentence
+
+> “Kafka is what happened. Postgres is the current numbers. Neo4j is the links. One Flink writer for learner-derived data, so they don’t fight.”
+
 ## Weak vs strong
 
 | Weak | Strong |
 |------|--------|
-| “Graph DB for everything” | “Graph for **relationships**, SQL for **current numbers**” |
-| Two writers to progress | “Only Flink writes derived state” |
+| “We use both because ITZA’s JD said so” | Names **questions** each store answers |
+| Two writers | One pipeline, two projections |
+| Graph on the hot page-load path | Graph for copilot / curriculum, SQL for the bar |
 
 **Read next:** [Data model](/docs/05-data-model) · [ADR-002](/docs/decisions) · [ADR-003](/docs/decisions)

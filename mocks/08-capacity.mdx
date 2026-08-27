@@ -1,10 +1,10 @@
 ---
 title: "Mock 8 — Size it: 10K events/sec"
-description: "1M registered, 100K DAU, class starts at 9am. Average is a lie. Staff engineer."
+description: "1M registered, 100K DAU, 9am class start. Average is a lie. Staff engineer."
 sidebarTitle: "8. Capacity"
 ---
 
-**Voice:** Staff. They want **back-of-envelope**, not a spreadsheet.
+**Voice:** Staff. They want multiplication, then one bottleneck.
 
 **Time:** 15–20 minutes.
 
@@ -18,32 +18,36 @@ sidebarTitle: "8. Capacity"
 
 ## Ask this first
 
-1. Are these **real ITZA numbers**? *(No. Say **illustrative** every time.)*
-2. Events per session? *(We used ~100 because of video heartbeats.)*
-3. Peak vs average? *(Assume peak ~10× average, design ~10K/sec.)*
+| Ask | Assume |
+|-----|--------|
+| Real ITZA traffic? | **No — illustrative** |
+| Heartbeat interval? | Every 5s while watching |
+| Session length? | ~10 min watch + quiz |
+| Peak / average? | 10×, design **10K/sec** |
+| Payload size? | ~1 KB |
 
 ---
 
-## Say this out loud (the math)
+## 15-minute script
 
-Write it as you speak:
+Write the chain on the board:
 
-- 100K DAU × 5 sessions/day ≈ **500K sessions/day**
-- 500K × 100 events ≈ **50 million events/day**
-- 50M / 86,400 ≈ **~580 events/sec average**
-- Peak 10× ≈ **~5,800/sec**
-- Headroom → design around **10,000/sec**
+1. 100K DAU × 5 sessions/day = **500K sessions/day**
+2. × 100 events/session = **50M events/day**  
+   *(100 is heartbeats + seeks + quiz answers, not 100 videos)*
+3. 50e6 / 86400 ≈ **580/sec average**
+4. 9am herd ×10 ≈ **5.8K/sec**
+5. Headroom → **10K/sec design**
 
-**Average hides 9am.** Everyone hits play together. That’s a **thundering herd**.
+**Why 100 events:** 10 min × 12 heartbeats/min ≈ 120 ticks if you never coalesce. So 100 is already slightly kind. If that’s too high, **lower the tick rate** — that’s the cheapest scale lever.
 
-What 10K/sec means:
+**Kafka:** 10K/sec × 1KB = 10 MB/s. × RF=3 ≈ 30 MB/s cluster write. Partitions: enough for ~3× peak per partition to stay safe (e.g. 10K/30 parts ≈ 330/sec/part — fine). Watch **hot keys**, not just averages.
 
-| Piece | Think about |
-|-------|-------------|
-| Kafka | Enough partitions for Flink to scale; disk = rate × retention × copies |
-| Flink | Parallelism cannot exceed useful partitions on the source |
-| Postgres | Don’t write a full row for **every** heartbeat — batch or fold in Flink first |
-| Hot key | One famous lesson still hammers one partition |
+**Flink:** source parallelism ≤ partitions. Catch-up speed > peak or recovery after [Mock 6](/mocks/06-failures) stacks on 9am.
+
+**Postgres:** 10K upserts/sec will hurt if each heartbeat is a row rewrite. **Fold in Flink**: write state every 5s per learner or on pause/complete. Effective DB QPS maybe hundreds, not 10K.
+
+**Do not** size GPUs from 10K/sec. Copilot is questions, not ticks.
 
 ---
 
@@ -51,14 +55,14 @@ What 10K/sec means:
 
 ```mermaid
 flowchart TB
-  DAU[100K_DAU] --> Sess[500K_sessions]
-  Sess --> Ev[50M_events_day]
-  Ev --> Avg[about_580_per_sec]
-  Avg --> Peak[times_10]
-  Peak --> Design[design_10K_per_sec]
-  Design --> Kafka
-  Design --> Flink
-  Design --> PG[Postgres_upserts]
+  A[100K_DAU] --> B[500K_sessions]
+  B --> C[50M_events]
+  C --> D[580_avg]
+  D --> E[9am_times_10]
+  E --> F[design_10K]
+  F --> K[Kafka_10MBps]
+  F --> J[Flink_parallelism]
+  F --> P[Postgres_folded_writes]
 ```
 
 ---
@@ -66,24 +70,44 @@ flowchart TB
 ## They will push you
 
 <AccordionGroup>
-  <Accordion title="Prove 100 events per session">
-    Heartbeat every few seconds in a 10-minute video **is** dozens of events. If they hate that, reduce client tick rate — that’s a product knob.
+  <Accordion title="Prove 5 sessions/day">
+    It’s an assumption. Sensitivity: 2 sessions → 40% of events. Show you can re-multiply. Don’t defend 5 as science.
   </Accordion>
-  <Accordion title="Postgres will melt">
-    Agree if you upsert on every tick. Mitigation: Flink emits state every N seconds or on complete/pause. **Say that before they do.**
+  <Accordion title="p99 event size is 10KB (trace dumps)">
+    Then 10K/sec is 100 MB/s. Ban fat payloads on the hot topic. Put traces elsewhere.
   </Accordion>
-  <Accordion title="Cost of the LLM at 10K/sec">
-    Trap. Events are not LLM calls. Copilot is rare. Don’t size GPUs from Kafka rate.
+  <Accordion title="All 100K DAU hit play in 60 seconds">
+    That’s ~1.7K starts/sec plus heartbeats ramping. Worse than 10× daily average. Design a **burst** number, rate-limit enroll storms, scale partitions before the term starts.
+  </Accordion>
+  <Accordion title="Postgres primary CPU 90% at 2K upserts/sec">
+    You’ve found the bottleneck. Batch JDBC, bigger instance, or fewer writes (fold). Don’t scale Flink first.
+  </Accordion>
+  <Accordion title="How many Flink TaskManagers?">
+    Capacity ≈ cores for CPU + memory for RocksDB block cache. Example: 10K/sec / 2K/sec per core ≈ 5 cores plus overhead → start 2× TMs with 4 slots and **measure**. No magic 42.
+  </Accordion>
+  <Accordion title="Multi-AZ Kafka latency">
+    Cross-AZ replication adds ms and cost. For this POC, one AZ demo is fine. Prod: RF across AZs, producer `acks=all`.
+  </Accordion>
+  <Accordion title="Cost ballpark">
+    Kafka disk + Flink compute + RDS IOPS dominate the pipeline. LLM is a separate line item on chat QPS. Saying “AWS will be $X” without usage is fake precision — ranges + drivers is better.
+  </Accordion>
+  <Accordion title="Read vs write">
+    Event path is **write-heavy**. UI reads are one row per page. Copilot is low QPS, heavier per call. Don’t mix the three in one number.
   </Accordion>
 </AccordionGroup>
 
 ---
 
+## Land this sentence
+
+> “580 average, 10K design, 9am is the real load. I will not write Postgres 10 thousand times a second — I’ll fold heartbeats in Flink.”
+
 ## Weak vs strong
 
 | Weak | Strong |
 |------|--------|
-| “We’ll use the cloud, it scales” | Shows **580 vs 10K** and the 9am spike |
-| Sizes LLM from event rate | Separates **pipeline QPS** vs **chat QPS** |
+| “Cloud autoscales” | Shows the 580 → 10K chain |
+| Sizes LLM from Kafka | Splits pipeline vs chat |
+| Ignores heartbeat rate | Treats tick rate as a **knob** |
 
 **Read next:** [Capacity](/docs/06-capacity)

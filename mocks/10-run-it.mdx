@@ -1,10 +1,10 @@
 ---
 title: "Mock 10 — How would you actually run this?"
-description: "Docker, Kubernetes, Terraform. What you refuse to build in week one. Mixed."
+description: "Docker, Kubernetes, Terraform. What you refuse in week one. Mixed."
 sidebarTitle: "10. Run it"
 ---
 
-**Voice:** Mixed. Honesty scores higher than a wall of YAML.
+**Voice:** Mixed. Empty Terraform is a smell. So is “we’ll never need K8s.”
 
 **Time:** 15–20 minutes.
 
@@ -18,20 +18,31 @@ sidebarTitle: "10. Run it"
 
 ## Ask this first
 
-1. Is this a **demo laptop** or a team platform? *(Week one = laptop or one compose file.)*
-2. Who clicks deploy? *(You, then CI later.)*
+| Ask | Assume |
+|-----|--------|
+| Laptop demo or team prod? | Week 1 = laptop / single compose |
+| Cloud? | Eventually AWS-like; don’t require it for the POC story |
+| Who deploys Flink? | You, one command, until that’s boring |
 
 ---
 
-## Say this out loud
+## 15-minute script
 
-**Week one:** one `docker compose`: Kafka, Flink, Postgres, maybe Neo4j. API + one Flink job. **Prove Priya’s path.** No multi-AZ. No service mesh.
+**Week 1 — prove Priya’s path**
 
-**When the slice works:** Kubernetes so the job restarts itself. One namespace. Keep it boring.
+`docker compose`: Kafka, Zookeeper/KRaft, Flink, Postgres. API. Seed catalog. Produce one session. See 42% in SQL. **No** Neo4j required if you’re still on V1. **No** Terraform.
 
-**Terraform:** after you know the boxes — VPC, Kafka (or MSK), RDS, IAM. Don’t write Terraform for services you haven’t run once.
+**When the job has been killed and has recovered from checkpoint** (do Mock 6 for real): worth talking K8s.
 
-**Not week one:** fancy GitOps, 50 dashboards, LangGraph, content-generation AI, multi-region.
+**Kubernetes:** one namespace. Deployments for API. Flink as an official operator or a single Job with **one** parallelism pipeline (don’t run two competing jobs). Checkpoint to S3/MinIO. Postgres as RDS **or** a PVC only for demo (RDS for anything you care about).
+
+**Terraform:** after you know the boxes: VPC, Kafka (MSK) or self-managed, RDS, IAM for checkpoint bucket, maybe EKS. Modules, not 3,000 lines of copy-paste before V1.
+
+**CI:** `mint`/tests later; for apps: build image, deploy namespace. Don’t build a platform team in week 1.
+
+**Absolutely not week 1:** service mesh, multi-region, GitOps theater, 40 dashboards, content-generation AI, LangGraph platform.
+
+K8s **restarts processes**. It does **not** replace Kafka retention or Flink checkpoints.
 
 ---
 
@@ -39,45 +50,68 @@ sidebarTitle: "10. Run it"
 
 ```mermaid
 flowchart LR
-  V1[V1_compose_slice]
-  V2[V2_Neo4j]
-  V3[V3_copilot]
-  V4[V4_dashboards]
-  V5[V5_K8s_Terraform]
-  V1 --> V2 --> V3 --> V4 --> V5
+  W1[Compose_V1_slice]
+  W2[Kill_Flink_prove_replay]
+  W3[K8s_same_apps]
+  W4[Terraform_cloud_boxes]
+  W1 --> W2 --> W3 --> W4
 ```
 
-| When | Run |
-|------|-----|
-| V1 | Compose: API, Kafka, Flink, Postgres |
-| V5 | Same apps, K8s Deployments + Terraform for cloud boxes |
-
-K8s **does not replace** Kafka’s log or Flink checkpoints. It only **restarts processes**.
+| Layer | Week 1 | Later |
+|-------|--------|--------|
+| Kafka | Compose | MSK / TF |
+| Flink | Compose | K8s + S3 checkpoints |
+| Postgres | Compose | RDS |
+| API | Local | Deployment + HPA if needed |
+| Neo4j / copilot | Skip | V2 / V3 |
 
 ---
 
 ## They will push you
 
 <AccordionGroup>
-  <Accordion title="Show me your Terraform">
-    “I can sketch modules: network, Kafka, RDS, Flink on K8s. I would not PR 3,000 lines before V1 works.” That’s senior, not lazy.
+  <Accordion title="Show me Terraform now">
+    Sketch: `module kafka`, `module rds`, `module k8s`. I will not PR it until compose replay works. If they insist, draw **resources**, not 400 lines of HCL from memory.
   </Accordion>
-  <Accordion title="Why K8s not ECS/Cloud Run?">
-    Flink wants stable disks/checkpoints and ops you understand. You can run Flink on K8s or a vendor. Pick one and name the **checkpoint store** (S3).
+  <Accordion title="Flink on Kubernetes vs EMR vs Confluent">
+    Pick one: K8s operator if the team is K8s-native; vendor if they already pay for it. The **invariant** is checkpoint storage + Kafka. The compute is swappable.
   </Accordion>
-  <Accordion title="GitOps?">
-    After the job has been restarted by hand without drama. Not as the first slide.
+  <Accordion title="StatefulSet vs Flink native K8s">
+    Don’t fake expertise. “I’d follow current Flink K8s docs; I care that each task manager can restore from the same checkpoint store.”
+  </Accordion>
+  <Accordion title="GitOps / Argo">
+    After the third successful prod deploy by hand. YAML in git is good; a full GitOps org is optional.
+  </Accordion>
+  <Accordion title="Secrets">
+    Not in git. K8s secrets or a manager. Kafka password in compose `.env` for local only.
+  </Accordion>
+  <Accordion title="Autoscaling Flink on CPU">
+    Lag-based scaling is smarter than CPU. Scale too slow and 9am dies. Mention, don’t implement in week 1.
+  </Accordion>
+  <Accordion title="Local vs prod parity">
+    Same **event envelope** and job graph. Not the same broker count. That’s OK. Don’t require 12 brokers on a laptop.
+  </Accordion>
+  <Accordion title="How do you demo in the interview?">
+    Compose up, curl complete, SQL 42%, kill Flink, curl again, job restarts, 42% stays correct. Dashboard lag panel. That’s worth more than Terraform screenshots.
+  </Accordion>
+  <Accordion title="Cost control">
+    Dev compose on a laptop is $0. Cloud: sleep non-prod at night, small RDS, don’t leave Flink at prod parallelism in a sandbox.
   </Accordion>
 </AccordionGroup>
 
 ---
 
+## Land this sentence
+
+> “Compose until Priya’s path and Flink replay are boring. K8s restarts the job. Terraform builds the cloud around it. I will not lead with YAML.”
+
 ## Weak vs strong
 
 | Weak | Strong |
 |------|--------|
-| 40 Terraform files, no running Flink | “Compose first. K8s when we need restarts. TF when we need a cloud account.” |
-| “Kubernetes gives exactly-once” | “K8s restarts pods. **Kafka + checkpoints** give recovery.” |
+| 40 `.tf` files, no running job | Demo path + kill-Flink recovery |
+| “K8s gives exactly-once” | Checkpoints + Kafka give recovery |
+| GitOps slide 1 | GitOps after deploys are dull |
 
 **Read next:** [Architecture version ladder](/docs/04-architecture)
 
@@ -85,4 +119,6 @@ K8s **does not replace** Kafka’s log or Flink checkpoints. It only **restarts 
 
 ## After all ten
 
-If you can tell Priya’s story, draw Kafka → Flink → two stores, and survive mocks 6–9, you are in the shape this role wants. Then do them **out loud** once more with a timer.
+You should be able to: tell Priya’s story, defend one topic / `learner_id`, separate calculator vs report card vs graph, survive an 8-minute outage, separate dupes vs late data, multiply to 10K/sec, name four dashboard panels, and refuse week-1 theater.
+
+Do each mock **once with a timer**, out loud.

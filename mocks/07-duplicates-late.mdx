@@ -1,10 +1,10 @@
 ---
 title: "Mock 7 — Duplicates and late events"
-description: "Two VIDEO_COMPLETED. Then a heartbeat that arrives after complete. Staff engineer."
+description: "Two VIDEO_COMPLETED. Then a heartbeat after complete. Staff engineer."
 sidebarTitle: "7. Duplicates and late"
 ---
 
-**Voice:** Staff. Two different bugs. Don’t mix the fixes.
+**Voice:** Staff. These are **two bugs**. Two fixes. Don’t blend them.
 
 **Time:** 15–20 minutes.
 
@@ -18,87 +18,113 @@ sidebarTitle: "7. Duplicates and late"
 
 ## Ask this first
 
-1. Same `event_id` twice, or two different ids for one click? *(Both happen in real life.)*
-2. Are we allowed to **reduce** watch time if a late heartbeat is older? *(Define a rule.)*
+| Ask | Assume |
+|-----|--------|
+| Same `event_id` or two ids? | Handle **both** |
+| Can we un-complete a video? | No |
+| Windowing on progress? | Max position / sum of deltas with event time |
+| Reward type? | One “finished video” XP per learner+content |
 
 ---
 
-## Say this out loud — two problems
+## 15-minute script
 
-**Problem 1 — duplicates (rewards)**  
-Kafka and Flink will **retry**. Same complete must not give two badges.
+### Bug A — duplicates (retries)
 
-- If **same** `event_id`: table `processed_events` — second time is a no-op.
-- If **new** id for the same click: you also need a **business key**, e.g. one completion reward per learner + video.
+Kafka redelivers. Flink restarts. Client double-taps Complete.
 
-**Problem 2 — late heartbeat (time)**  
-Arrival order is 10:01 start, 10:05 complete, 10:03 progress.  
-Wall-clock order is wrong. **Event time** is still 10:01 → 10:03 → 10:05.
+**Same `event_id`:** `INSERT processed_events(event_id) ON CONFLICT DO NOTHING`. If conflict, skip reward and skip extra COMPLETED edge.
 
-Use **watermarks** (Flink’s “I think time has moved this far”). Don’t let “last message that arrived” overwrite history blindly.
+**Different `event_id`, same click:** also unique `(learner_id, content_id, reward_type)` so two UUIDs don’t pay twice.
+
+At-least-once is normal. **Idempotent sinks** are the product guarantee. Exactly-once end-to-end is optional extra (transactions, slower).
+
+### Bug B — late heartbeat (time)
+
+Arrival: 10:01 start, 10:05 complete, then 10:03 progress.
+
+If you use **processing time** (“now”), 10:03 looks *after* complete. Watch time and windows go wrong.
+
+**Event time** = timestamps in the events. Sort in time: start → progress → complete.
+
+**Watermark** ≈ max event time seen minus allowed lateness (e.g. 10–30s). When watermark passes a window, you close it. Very late data: side output, metric `late_events`, don’t corrupt a closed window unless you reopen (expensive).
+
+**Rule after complete:** ignore progress that would lower state; or only `max(position)`. Never delete COMPLETED because a late packet arrived.
+
+**Idle partition:** no events → watermark stuck → windows never close. `withIdleness`.
 
 ---
 
 ## Draw this
 
-**Duplicates**
-
 ```mermaid
-sequenceDiagram
-  participant K as Kafka
-  participant F as Flink
-  participant P as Postgres
-
-  K->>F: COMPLETED id=X
-  F->>P: reward once, remember X
-  K->>F: COMPLETED id=X again
-  F->>P: X already seen stop
+flowchart TB
+  subgraph A [Duplicates]
+    E1[COMPLETED_id_X] --> Dedup[processed_events]
+    E2[COMPLETED_id_X] --> Dedup
+    Dedup --> One[One_reward]
+  end
 ```
 
-**Late event**
-
 ```mermaid
-sequenceDiagram
-  participant F as Flink
-  Note over F: Arrives in this order
-  F->>F: 10:01 STARTED
-  F->>F: 10:05 COMPLETED
-  F->>F: 10:03 PROGRESS late
-  Note over F: Event time still 10:03 between start and complete
+flowchart LR
+  subgraph time [Event_time_axis]
+    T1[10:01_STARTED]
+    T2[10:03_PROGRESS]
+    T3[10:05_COMPLETED]
+    T1 --> T2 --> T3
+  end
+  subgraph arrive [Arrival_order]
+    A1[STARTED]
+    A2[COMPLETED]
+    A3[PROGRESS]
+    A1 --> A2 --> A3
+  end
 ```
-
----
-
-## Simple words
-
-| Term | Meaning |
-|------|---------|
-| **Idempotent** | Doing it twice = doing it once |
-| **Event time** | When it happened on Priya’s clock |
-| **Watermark** | “We probably won’t see anything older than this” — closes windows |
-
-Empty Kafka partition can **stall** watermarks. Fix: treat idle partitions as idle (`withIdleness`) so time still moves.
 
 ---
 
 ## They will push you
 
 <AccordionGroup>
-  <Accordion title="Do we un-complete the video if late progress is 50%?">
-    No. Complete is a fact. Progress can update **max position** or be ignored if after complete — **pick a rule and say it**.
+  <Accordion title="Is event_id globally unique?">
+    UUID from client **or** server. If client-generated, API can still reject empty ids. Server-generated: hash(learner, content, type, truncated timestamp) is possible but collision-aware. Prefer UUID.
   </Accordion>
-  <Accordion title="Why not processing time?">
-    Then late progress looks like it happened **after** complete. Windows lie. That’s why this question exists.
+  <Accordion title="processed_events table grows forever">
+    True. Partition by week, or TTL after you’re past Kafka retention + a margin. If you delete too soon, a late redelivery can double-pay.
+  </Accordion>
+  <Accordion title="Flink state dedup vs Postgres unique constraint">
+    Both. Flink state is fast but lost without checkpoint. Unique constraint is the **last lock**. Defense in depth.
+  </Accordion>
+  <Accordion title="Allowed lateness 1 hour because mobile is offline">
+    Then windows stay open, memory grows, “complete” UI is delayed. Better: treat offline as a **batch of events** with real timestamps when they reconnect; smaller lateness for online heartbeats. Or process session as a bounded list, not a 1-hour window.
+  </Accordion>
+  <Accordion title="Clock skew: Priya’s phone is 10 minutes slow">
+    Prefer server receive time only as a **bound**, or NTP. If event time is nonsense (year 2010), drop or clamp. Metric on skew.
+  </Accordion>
+  <Accordion title="QUIZ_COMPLETED duplicate vs VIDEO">
+    Same pattern. Same `event_id` table. Reward keys include quiz id + attempt if retries should pay once per attempt or once per quiz — **product rule, say it.**
+  </Accordion>
+  <Accordion title="Watermark vs processing-time timer">
+    Timers on processing time fire by wall clock (session timeout). Don’t mix: use event-time timers for “no progress for 30s of *video time*.”
+  </Accordion>
+  <Accordion title="Show an example of a wrong processing-time result">
+    Complete arrives, you set `completed=true`. Late progress arrives “now,” you add 5s watch **after** complete and maybe reopen the video. Event time would apply those 5s **before** complete. That’s the whiteboard win.
   </Accordion>
 </AccordionGroup>
 
 ---
 
+## Land this sentence
+
+> “Retries need **ids**. Late packets need **event time**. I don’t use one trick for both.”
+
 ## Weak vs strong
 
 | Weak | Strong |
 |------|--------|
-| One hand-wave for both | “Retry ≠ late. Ids vs timestamps.” |
-| “Exactly-once so duplicates never happen” | “Redelivery happens. Sinks must be safe.” |
+| “Exactly-once, so no dupes” | Redelivery happens; unique keys |
+| Last-write-wins on arrival | Event-time order + watermark policy |
+| Un-complete on late progress | Complete is sticky |
 
 **Read next:** [ADR-005](/docs/decisions) · [ADR-007](/docs/decisions)
