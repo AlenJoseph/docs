@@ -1,6 +1,6 @@
 ---
 title: "How to use these mocks"
-description: "Ten 15–20 minute system design interviews. Practice out loud. Same learner (Priya) as the rest of the docs."
+description: "Ten design whiteboards plus five brutal senior debug incidents. Same learner (Priya)."
 sidebarTitle: "How to practice"
 ---
 
@@ -48,3 +48,15 @@ Read the **prompt**. Pause. Talk for 15 minutes. Cover happy path, one failure, 
 5. **Then health** — lag, checkpoints, errors.
 
 If you get stuck, tell the Priya story from [End to end](/docs/00-end-to-end).
+
+## Senior debug (very hard)
+
+Do these **after** mocks 6–9. The dashboards look fine. The first sentence on-call says is usually wrong. Practice: hypotheses first, **what you refuse to do** (restart, timeout++, earliest offsets), then the real cause.
+
+| # | Title | The trap |
+|---|--------|----------|
+| A | [Silent partition](/mocks/debug-01-silent-partition) | Total lag is healthy; one partition is dead |
+| B | [Checkpoint spiral](/mocks/debug-02-checkpoint-spiral) | Raising the timeout feeds the fire |
+| C | [Replay storm](/mocks/debug-03-replay-storm) | `event_id` unique, XP still doubled |
+| D | [Three truths](/mocks/debug-04-store-divergence) | “Eventual consistency” for an hours-old lie |
+| E | [Silent 2%](/mocks/debug-05-silent-drops) | In Kafka, never processed — no sink errors |

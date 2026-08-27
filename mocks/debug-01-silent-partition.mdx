@@ -1,0 +1,137 @@
+---
+title: "Debug A — Aggregate lag is fine, Priya is frozen"
+description: "Senior incident: only some learners stop updating. The first dashboard lies."
+sidebarTitle: "A. Silent partition"
+---
+
+**Voice:** Staff debug. 25–30 minutes. They will hide the per-partition view until you ask.
+
+**Difficulty:** The global graphs look *healthy*.
+
+---
+
+## Prompt
+
+> “Priya finished photosynthesis 40 minutes ago. Kafka is ‘fine’ — lag is ~2,000 messages total. Flink is running, checkpoints succeed. 99% of learners are updating. Priya and about 4% of others are frozen. Debug. You have the production dashboards — tell me what you open **first**, and what you refuse to restart.”
+
+---
+
+## Ask this first
+
+| Ask | Why |
+|-----|-----|
+| Frozen = UI only, or also missing in `learner_course_state`? | UI cache vs pipeline |
+| Same Kafka partition / Flink subtask? | Correlation |
+| Did we deploy the API or Flink in the last hour? | Poison schema vs job bug |
+| Can you produce a test event for `learner-123` *now*? | Live vs historical |
+| Checkpoint succeeding **for all subtasks**? | Alignment can hide one stuck reader if you’re looking at the wrong metric |
+
+Assume: row in Postgres is stale. Events **are** in Kafka for her `learner_id`.
+
+---
+
+## What a senior does (order)
+
+<Warning>
+Restarting Flink is the junior move. If a poison message is at the head of a partition, restart **replays the same poison** and you look busy while Priya stays frozen.
+</Warning>
+
+**1. Split “lag”**
+
+Total lag 2,000 on 40 partitions = **50 per partition average**. One partition at 2,000 and 39 at 0 is a **stop**. Ask for **lag by partition**. If they only show sum, you already caught the trap.
+
+**2. Map Priya → partition**
+
+`murmur2(learner-123) % N`. Confirm every frozen learner hashes to **the same partition** (say P7). If they don’t share a partition, it’s **keyed skew / one subtask**, not Kafka-head-of-line.
+
+**3. Two different pathologies (don’t mix)**
+
+```mermaid
+flowchart TB
+  Frozen[4_percent_frozen]
+  Frozen --> Q{Same_Kafka_partition?}
+  Q -->|yes| Poison[Poison_or_blocked_fetch_on_that_partition]
+  Q -->|no| Task[One_Flink_subtask_stuck_or_hot]
+```
+
+**Path poison (same partition):** deserialize fails, default is often **fail the task** *or* stall that consumer. Some settings skip; some halt. Head-of-line: nothing *behind* the bad offset for P7 is read — all keys on P7 freeze. Other partitions look perfect. **Global lag looks small.**
+
+**Path stuck subtask (keys spread across partitions):** backpressure / JDBC pool / async HTTP deadlock **on one TM slot**. Those keys starve. Lag may show on several partitions this task reads.
+
+**4. Prove events exist**
+
+Consume **one** message for Priya with a throwaway consumer (different `group.id`) at her offset. If the payload is valid JSON, the job is stuck *after* read. If it’s truncated / wrong schema / huge, you found poison.
+
+**5. Fix without making it worse**
+
+- Poison: skip or DLQ **that offset**, metric `dropped_poison`, page schema owner. Don’t “start from latest” (silent data loss).
+- Stuck task: thread dump / Flink flame graph / JDBC waits. Fix the block. Then catch up.
+
+**Refuse:** delete consumer group, bump to latest, scale parallelism “to unstick Kafka.”
+
+---
+
+## Draw this
+
+```mermaid
+flowchart LR
+  subgraph kafka [Kafka]
+    P6[P6_lag_0]
+    P7[P7_head_poison_lag_2k]
+    P8[P8_lag_0]
+  end
+  P6 --> F[Flink]
+  P7 -.->|blocked| F
+  P8 --> F
+  F --> PG[Postgres]
+```
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="I already restarted twice. Still frozen.">
+    Expected. Same offset, same poison. Restarts prove it’s not a one-off OOM. Look at the **exception on that subtask** in logs around the first freeze, not the latest restart.
+  </Accordion>
+  <Accordion title="Why didn’t checkpoints fail?">
+    If the source isn’t making progress on P7 but other tasks checkpoint, you can still get **aligned** checkpoints if the stuck operator still participates slowly — or the job is `RESTARTING` so fast you misread “last success.” Ask: **end-to-end checkpoint duration** and **number of aligned vs aborted**. Also: at-least-once can checkpoint while one partition lags if you misconfigured the source. Be honest: “I’d check whether P7’s current offset is moving between two checkpoints.”
+  </Accordion>
+  <Accordion title="Skip the poison and we lose her complete">
+    Yes. DLQ the raw bytes, page a human, **replay a repaired message** with a *new* `event_id` only if product agrees. Don’t invent a complete.
+  </Accordion>
+  <Accordion title="It’s not poison — partition fetch max.bytes and a 20MB message">
+    Same head-of-line. One oversized record stalls P7. Cap producer size at the API. Increase fetch only as a **temporary** unblock.
+  </Accordion>
+  <Accordion title="Frozen learners are all in India, different partitions">
+    Then it’s not P7. Think **geo**: client clock, or a regional API that can’t reach Kafka, or a **feature flag**. Don’t force the partition story.
+  </Accordion>
+  <Accordion title="Flink UI shows no backpressure">
+    Backpressure tab is **downstream**. A source blocked on deserialize may not look like classic backpressure. Check **records received per task** — one task at 0.
+  </Accordion>
+  <Accordion title="Can we add a second consumer group to skip P7?">
+    Two groups both sinking = duplicate rewards. Don’t. Fix the offset in the **same** group.
+  </Accordion>
+  <Accordion title="How do you prevent the next poison?">
+    Schema validation in the API (reject 4xx). Flink: `SideOutput` for parse failures, never fail the whole job on one record. Alert `parse_fail > 0`.
+  </Accordion>
+  <Accordion title="Why 4%? We have 48 partitions.">
+    1/48 ≈ 2%. 4% means **two** partitions or skew in key space. Don’t need the math to be perfect — need to **check**, not assume uniform.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Land this sentence
+
+> “Total lag is a vanity metric. I split lag by partition, map the frozen learner to a key, and I will not restart onto the same poison offset.”
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+| Restart Flink, scale to 64 | Per-partition lag, then payload at the head |
+| “Kafka is healthy” | “Sum lag hid a dead partition” |
+| Seek to latest | DLQ + repair, no silent skip of a day |
+
+**Warm-up:** [Mock 2](/mocks/02-kafka) · [Mock 6](/mocks/06-failures)

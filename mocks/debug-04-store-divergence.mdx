@@ -1,0 +1,132 @@
+---
+title: "Debug D — Three truths: bar, graph, copilot"
+description: "Senior incident: Postgres 42%, Neo4j COMPLETED, copilot says she’s a beginner. First diagnosis is always ‘eventual consistency.’"
+sidebarTitle: "D. Three truths"
+---
+
+**Voice:** Head of Engineering + staff. They want you to **disprove** the easy story.
+
+**Difficulty:** All three systems are “up.” The data disagrees.
+
+---
+
+## Prompt
+
+> “Priya’s course bar shows **42%**. Neo4j has `COMPLETED` on photosynthesis. The copilot says she **hasn’t finished any videos** and recommends the intro. Postgres replica lag is 200ms. ‘Eventual consistency’ was the on-call’s first message. You’re the senior. Prove what’s actually wrong.”
+
+---
+
+## Ask this first
+
+| Ask | Why |
+|-----|-----|
+| Copilot learner tool: **which** Postgres? Primary or replica? | Read replica lag vs wrong database |
+| Copilot graph tool: same Neo4j cluster? | Staging vs prod |
+| When was 42% written vs when she asked? | Race of seconds vs hours |
+| Copilot prompt: do we pass `learner_id` or email? | **Wrong person** |
+| Is there a `course_id` filter on graph queries? | COMPLETED on another course |
+
+Assume she’s been 42% for **hours**, not 2 seconds.
+
+---
+
+## What a senior does (order)
+
+**Disprove eventual consistency first**
+
+200ms replica lag cannot explain hours of “beginner.” If on-call said eventual consistency, they **didn’t look at timestamps**.
+
+**Three read paths — three bugs**
+
+```mermaid
+flowchart TB
+  Q[Copilot_question]
+  Q --> PG[Learner_tool]
+  Q --> Neo[Graph_tool]
+  Q --> RAG[Search_tool]
+  PG --> Prompt
+  Neo --> Prompt
+  RAG --> Prompt
+  Prompt --> LLM
+```
+
+Walk **each tool’s query** as if it’s a PR review.
+
+| Tool | What must be true | Hard bugs |
+|------|-------------------|-----------|
+ | Postgres | `WHERE learner_id = Priya AND course_id = intro-biology` | Default course `null`; tool uses `user_id` vs `learner_id`; **cached** embedding of state from yesterday |
+ | Neo4j | Same ids | COMPLETED exists but copilot query is `(l)-[:MASTERED]->` not `COMPLETED`; or **direction** reversed |
+ | RAG | Lesson text | RAG returns **generic** “start here” chunk with high score; model **ignores** tools if the prompt says “be encouraging” |
+
+**The nasty one (very senior):** learner tool returns 42% **in the traces**, but the **prompt template dropped the JSON** after a token limit / “summarize tools.” LLM only sees RAG. You debug SQL and never look at the **actual prompt**.
+
+**Second nasty:** `learner_id` collision after a **user merge** (anonymous → Priya). Graph has COMPLETED on old id. Postgres merged. Copilot still queries old id from a JWT.
+
+**Stop saying “eventual consistency”** unless `projected_at` is seconds ago and copilot is seconds ago.
+
+---
+
+## Draw this
+
+```mermaid
+sequenceDiagram
+  participant C as Copilot
+  participant L as Learner_tool
+  participant G as Graph_tool
+  participant LLM
+
+  C->>L: learner-123 intro-biology
+  L-->>C: 42 percent
+  C->>G: MATCH COMPLETED
+  G-->>C: photosynthesis done
+  Note over C,LLM: Prompt builder drops tool JSON
+  C->>LLM: RAG only start at the beginning
+  LLM-->>C: you have not finished any videos
+```
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="Replica lag 200ms is the ticket title">
+    I’d still check `pg_last_xact_replay_timestamp` **at the moment of the question**. If 200ms, close that hypothesis. Don’t debug replica for an hour-old lie.
+  </Accordion>
+  <Accordion title="Show me the copilot is ‘working’ — 200ms latency">
+    Fast and wrong. Latency SLO is not correctness. Add eval: fixture Priya must mention 42% or 68%.
+  </Accordion>
+  <Accordion title="Neo4j COMPLETED but progress 42% is correct (partial course)">
+    Then copilot **shouldn’t** say zero videos. The bug is the **prompt/graph query**, not Flink. Don’t rebuild the pipeline.
+  </Accordion>
+  <Accordion title="We pass the whole learner row and the model ignores it">
+    Instruction order, or RAG chunk contains “YOU ARE A TUTOR start from basics” — injection. Treat docs as untrusted. Put tools **after** system rules, or strip instruction-like text.
+  </Accordion>
+  <Accordion title="Can we trust traces if they’re sampled 1%?">
+    For this incident, force-trace `learner-123` or reproduce with a debug flag. Sampling will miss her.
+  </Accordion>
+  <Accordion title="Merge account incident last week">
+    Now we’re talking. Map `legacy_id` → `learner-123` in **all three** stores. Graph leftover nodes are this class of bug.
+  </Accordion>
+  <Accordion title="Should Flink write a ‘copilot snapshot’ topic?">
+    Extra truth. Prefer **one** learner tool that hits primary for copilot (low QPS). Don’t add a fourth store to paper over a prompt bug.
+  </Accordion>
+  <Accordion title="How do you prevent recurrence?">
+    Contract test: given Postgres 42% + COMPLETED edge, golden answer must not contain “haven’t finished any.” CI on the orchestrator, not on Flink.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Land this sentence
+
+> “If the bar and the graph agree and the copilot doesn’t, I debug the **orchestrator and the prompt**, not Kafka. Eventual consistency is a hypothesis with a timestamp, not a personality.”
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+ | “Replicas, give it time” | Hours vs 200ms — hypothesis dead |
+ | Rebuild Flink | Read the actual prompt bytes |
+ | Add another cache | Golden test on Priya fixture |
+
+**Warm-up:** [Mock 4](/mocks/04-two-stores) · [Mock 5](/mocks/05-copilot)

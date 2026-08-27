@@ -1,0 +1,125 @@
+---
+title: "Debug C — Replay storm after a ‘simple’ deploy"
+description: "Senior incident: unique event_ids, still double rewards. Restoring state went wrong."
+sidebarTitle: "C. Replay storm"
+---
+
+**Voice:** Staff debug. They will swear `event_id` makes duplicates impossible.
+
+**Difficulty:** Idempotency was real **until** the restore story broke it.
+
+---
+
+## Prompt
+
+> “We deployed Flink 1.18 → 1.19 with a savepoint. Job came up. Checkpoints green. Then finance: **double XP** for ~4,000 learners in 12 minutes. `processed_events` has one row per `event_id`. Kafka shows each complete **once**. Explain how that’s possible, how you stop the bleeding, and what you verify before the next savepoint.”
+
+---
+
+## Ask this first
+
+| Ask | Why |
+|-----|-----|
+| One Flink app or two (blue/green)? | Two sinks |
+| Start position after restore: savepoint vs `group.offsets` vs `earliest`? | Full replay |
+| Was `processed_events` truncated “because it was 200GB”? | Dedup amputated |
+| Did operator **UIDs** change (graph reshape)? | State not restored, keyed state empty, replay looks like first time **in Flink** but Kafka offsets might still be old — mix carefully |
+| Reward unique key: `event_id` only, or `(learner, content, type)`? | Two ids, one click |
+
+---
+
+## What a senior does (order)
+
+**Stop bleeding first**
+
+1. Pause the **sink** or stop the job.  
+2. Confirm **how many Flink jobs** write `learner_rewards` (prod + “debug” clone is a classic).  
+3. Do **not** `TRUNCATE processed_events`.
+
+Then explain **mechanisms that beat a unique `event_id`:**
+
+```mermaid
+flowchart TB
+  Dup[Double_XP]
+  Dup --> TwoJobs[Two_jobs_two_groups]
+  Dup --> Replay[Replay_from_earliest_empty_dedup]
+  Dup --> BizKey[Two_event_ids_one_complete]
+  Dup --> RewardTbl[Reward_table_no_unique_on_business_key]
+```
+
+**A. Two processing pipelines**  
+Savepoint job **plus** old job still running (K8s rollout left 2). Same Kafka topic, **two consumer groups** → every event processed twice. `event_id` is unique **per insert attempt** — both succeed if they don’t share a transaction. `processed_events` unique on `event_id`: **both jobs insert the same id** → second should fail **unless** they use different DBs, or `ON CONFLICT DO NOTHING` then **still insert reward** in another statement without the same transaction.
+
+**The senior bug:** Job 1: insert processed, insert reward. Job 2: processed conflict skip, **still inserts reward** because reward code isn’t in the same conflict path.
+
+**B. Restore didn’t restore**  
+UID change → empty keyed state. Someone set `scan.startup.mode: earliest` “to be safe.” Kafka replay + **truncated** `processed_events` = every complete is new. You said processed has one row per id **now** — then the 4,000 doubles happened **before** unique constraint, or rewards table has **no** unique `(learner_id, content_id, reward_type)`.
+
+**C. Client double-submit two UUIDs**  
+Deploy of mobile app + Flink same hour. Two `event_id`s, one video. Unique on `event_id` is useless.
+
+**What you’d find in 12 minutes of data:** reward rows with `source_event_id` different, same learner+video, 2 seconds apart → client. Same `source_event_id` twice → two jobs or missing unique.
+
+---
+
+## Draw this
+
+```mermaid
+sequenceDiagram
+  participant K as Kafka
+  participant A as Flink_old
+  participant B as Flink_new
+  participant R as learner_rewards
+
+  K->>A: COMPLETED id=X
+  K->>B: COMPLETED id=X
+  A->>R: XP
+  B->>R: XP again
+```
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="processed_events unique on event_id — second insert must fail">
+    Only if both jobs share that table **and** the reward insert is in the **same** transaction as the processed insert. Separate connections = race: both see “not processed,” both insert reward, one processed insert fails. Classic.
+  </Accordion>
+  <Accordion title="We use exactly-once Kafka + Flink">
+    Exactly-once to **Kafka**. JDBC sink is often at-least-once unless you did the hard work. Don’t hide behind the phrase.
+  </Accordion>
+  <Accordion title="How do you claw back XP?">
+    Product call. Technical: reward rows with duplicate business key, keep min(`earned_at`), delete extras, emit compensating event. Don’t silently decrement without an audit log.
+  </Accordion>
+  <Accordion title="Savepoint restore checklist (they ask you to dictate)">
+    (1) `--allowNonRestoredState` off unless you can name every missing operator. (2) UID every operator. (3) Startup = **restore offsets in state**, not earliest. (4) One consumer group. (5) Replica count 1 for the job. (6) Dry-run on a copy of prod Kafka with a **scratch** database.
+  </Accordion>
+  <Accordion title="Why 4,000 not everyone?">
+    Only learners who **completed** during the overlap window. Or only the partition range the old job still held. 12 minutes × completes/sec.
+  </Accordion>
+  <Accordion title="Blue/green with two groups is our pattern">
+    Then **only one group may sink to prod rewards**. Green writes to a shadow table until cutover. Two groups + one table is the incident.
+  </Accordion>
+  <Accordion title="Can Flink state dedup replace the SQL unique?">
+    No. State is gone if restore fails. SQL unique is the last lock. Use **both**.
+  </Accordion>
+  <Accordion title="We changed the graph to add a Neo4j sink — UIDs shifted">
+    That’s why keyed dedup in Flink was empty and someone “fixed” by reading earliest. Chain of junior fixes. Tell that story without blaming a name.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Land this sentence
+
+> “Unique `event_id` is not unique **processing**. I look for two jobs, a replay from earliest, and a reward insert that isn’t in the same conflict as `processed_events`.”
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+ | “Impossible, we have event_id” | Race + two sinks + business key |
+ | Truncate and move on | Stop job, count jobs, lock rewards table |
+ | Trust savepoint | UID + startup mode checklist |
+
+**Warm-up:** [Mock 7](/mocks/07-duplicates-late) · [Mock 10](/mocks/10-run-it)

@@ -1,0 +1,125 @@
+---
+title: "Debug B — Checkpoint death spiral"
+description: "Senior incident: job restarts every few minutes. Timeouts. The timeout is not the root cause."
+sidebarTitle: "B. Checkpoint spiral"
+---
+
+**Voice:** Staff debug. They will offer “increase checkpoint timeout to 15 minutes.” That’s the trap.
+
+**Difficulty:** Symptoms look like “Flink is unstable.” Cause is **one hot key + RocksDB + barrier alignment**.
+
+---
+
+## Prompt
+
+> “Since 14:03, the Flink job restarts every 3–4 minutes. Checkpoint timeout 2 minutes. We raised it to 10 minutes; now it fails at 9:50. p99 on the sink path went 40ms → 900ms. CPU is 45%. Heap is 60%. Traffic is 3× a normal afternoon because a national exam just started. Fix the **cause**, not the timer.”
+
+---
+
+## Ask this first
+
+| Ask | Why |
+|-----|-----|
+| Did parallelism or RocksDB memory change in the deploy? | Self-inflicted |
+| Incremental checkpoints on? | Full snapshot every time will not survive 3× |
+| Which operator is slow in the checkpoint history? | Alignment vs snapshot vs async upload |
+| One TaskManager or all? | Hot key vs cluster-wide GC |
+| Kafka lag **during** the 3 minutes? | Catch-up vs stall |
+
+---
+
+## What a senior does (order)
+
+**1. Name the loop**
+
+Checkpoint starts → wait for **barriers to align** on the slowest subtask → timeout → job fail → restore → replay → more state churn → slower still. Raising the timeout **feeds** the spiral.
+
+**2. Flink UI, not Kubernetes CPU**
+
+- **Checkpoint history:** aligned vs declined; which operator last?
+- **Backpressure:** one subtask **OK** or **HIGH**?
+- **Flame / rocksdb**: `block cache hit`, compaction pending, `num-running-compactions`
+
+**3. Exam herd is not uniform**
+
+Same lesson id ≠ same Kafka partition (key is `learner_id`). But a **celebrity instructor account** or **load-test learner** used in schools can be one key with 1000× heartbeats. That subtask’s RocksDB is huge; compaction blocks snapshot.
+
+**4. Why CPU is 45%**
+
+You’re **latency-bound** on disk/RocksDB, not compute. Average CPU lies. Ask **CPU of the hot TM** and **iowait**.
+
+**5. Real fixes (pick, don’t stack blindly)**
+
+| Lever | Effect |
+|-------|--------|
+ | Cap heartbeat per learner at API | Stops the hot key |
+ | Unaligned checkpoints / longer **but** find the task first | Last resort |
+ | RocksDB block cache **up** on TMs (256MB → few GB) | Hits vs compaction |
+ | Incremental checkpoints | Smaller each snapshot |
+ | Split the monster key (product exception) | Last, breaks order |
+
+**Refuse:** timeout 30 min, `restart.strategy` infinite, “scale to 200 parallelism” without more **partitions** (you just add idle slots).
+
+---
+
+## Draw this
+
+```mermaid
+flowchart TB
+  Hot[Hot_learner_heartbeats] --> T[One_subtask]
+  T --> Rocks[RocksDB_compaction]
+  Rocks --> Align[Barrier_alignment_waits]
+  Align --> TO[Checkpoint_timeout]
+  TO --> Restart[Restore_and_replay]
+  Restart --> Hot
+```
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="Unaligned checkpoints will save us">
+    They reduce alignment wait. They do **not** fix a TM that cannot snapshot RocksDB in time. Use after you prove alignment is the wait, not the snapshot.
+  </Accordion>
+  <Accordion title="Just turn off checkpoints until the exam ends">
+    You now have **no recovery**. Exam is the moment you **need** checkpoints. Don’t.
+  </Accordion>
+  <Accordion title="Heap 60% so it’s not GC">
+    60% average. Checkpoint triggers a **sync** that spikes heap. Look at **GC pauses during checkpoint**, not dashboard average. ZGC/G1 pause logs.
+  </Accordion>
+  <Accordion title="We already have incremental checkpoints">
+    Then look at **upload to S3** throttling, or **shared RocksDB mutex** from compaction. Incremental doesn’t help if local snapshot is stuck.
+  </Accordion>
+  <Accordion title="Scale TaskManagers 2×">
+    Helpful if CPU-bound. Here one key **cannot split** without a new partition key. Scaling adds empty workers. Measure per-subtask records/sec **percentile**.
+  </Accordion>
+  <Accordion title="Async sink to Postgres is the 900ms p99">
+    Possible **second** bottleneck: connection pool = parallelism, each stall blocks checkpoint if the sink is in the aligned graph. Separate: disable sink to a discard in a **clone job**? Too dangerous in prod. Check JDBC `wait` metrics first. Fold heartbeats ([Mock 8](/mocks/08-capacity)) so sink isn’t 3×.
+  </Accordion>
+  <Accordion title="Savepoint, change parallelism, restore">
+    Valid **after** the fire if UIDs match. During the spiral, savepoint will also wait on the hot task. Drain traffic first (rate limit API heartbeats).
+  </Accordion>
+  <Accordion title="How do you confirm the hot key?">
+    Flink metric `numRecordsInPerSecond` per subtask. Kafka partition rates. API top-`learner_id` producer. Don’t guess “exam” without a key.
+  </Accordion>
+  <Accordion title="Business asks to drop checkpointing SLA during exams">
+    Offer **rate limits** and **cache lesson metadata** instead. Trading away recovery during peak is how you lose completes.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Land this sentence
+
+> “The timeout is a fuse, not a cause. I find the subtask that won’t align, almost always a hot key or RocksDB, and I will not lengthen the fuse forever.”
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+ | Checkpoint timeout 15 min | Per-subtask records + RocksDB metrics |
+ | Scale the cluster | Cap heartbeats / split is a product decision |
+ | Disable checkpoints | Protect recovery at peak |
+
+**Warm-up:** [Mock 3](/mocks/03-flink-job) · [Mock 8](/mocks/08-capacity)

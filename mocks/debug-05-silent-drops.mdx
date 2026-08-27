@@ -1,0 +1,132 @@
+---
+title: "Debug E — Two percent of completes never happened"
+description: "Senior incident: no errors, lag zero, checkpoints green. Completes vanish for offline and idle partitions."
+sidebarTitle: "E. Silent 2%"
+---
+
+**Voice:** Staff debug. The dashboard is green. Product has receipts (students filmed the complete screen).
+
+**Difficulty:** **You are dropping data on purpose** and calling it streaming.
+
+---
+
+## Prompt
+
+> “Support: ~2% of `VIDEO_COMPLETED` never show in Postgres. Not the same school. Not one partition. Flink: 0 failed checkpoints, 0 sink exceptions, Kafka lag ~0. API 201s the complete. You can grab any `event_id` from the client logs — **that id is in Kafka**. It is **not** in `processed_events`. The job has been ‘healthy’ for three weeks. Find the discard path.”
+
+---
+
+## Ask this first
+
+| Ask | Why |
+|-----|-----|
+| Event time vs processing time in the job? | Windows |
+| `allowedLateness`? `withIdleness`? | The usual murder weapons |
+| Completes from mobile background / offline queue? | Burst of old timestamps |
+| Side outputs enabled? Anyone watching `late-events`? | Silent drop |
+| `SKIP` on watermark? or `drop` in a filter `event.timestamp < watermark` you added to “fix disorder”? | Custom foot-gun |
+
+Assume: message **is** in Kafka, **never** reached the sink.
+
+---
+
+## What a senior does (order)
+
+Lag 0 means **the source read it**. So the drop is **in the operators**, not “Kafka lost it.”
+
+**Hunt discard, not crash**
+
+```mermaid
+flowchart LR
+  K[In_Kafka] --> Src[Source_read]
+  Src --> F[Filter_or_window]
+  F -->|late_or_idle| Hole[Never_sink]
+  F -->|on_time| PG[Postgres]
+```
+
+**Hypothesis 1 — late data dropped**  
+Mobile sends complete with event time **12 minutes ago** (offline). Watermark already moved. Default allowed lateness 0. Record goes to **late side output** you never wired. Metric none. Green dashboard.
+
+**Hypothesis 2 — idle watermark + empty partitions**  
+`withIdleness(30s)` advances watermark on quiet partitions **as if time jumped**. Combined with a **global** watermark (min over partitions), you can **prematurely** close windows **or** mark not-yet-read partitions’ future events late when they finally arrive. The 2% are keys on **quiet** partitions that suddenly fire.
+
+**Hypothesis 3 — you filter “future” and “past”**  
+Someone clamped timestamps: drop if `ts < now-5min` **using processing time**. Offline completes die. API still 201. Kafka still has them. Flink “helps.”
+
+**Hypothesis 4 — `keyBy` then window, complete outside window**  
+Tumbling 5s windows on **progress**, and a bug applies the same window to completes. Complete on window already fired.
+
+**Prove it:** Flink metric `numLateRecordsDropped` / side-output counter. If zero, **grep the job** for `filter`, `timestamp`, `isLate`. Reprocess **one** missing `event_id` in a **staging** job with lateness 1 hour — if it lands, you found it.
+
+**Do not:** reprocess **all** of Kafka in prod tonight.
+
+---
+
+## Draw this
+
+```mermaid
+sequenceDiagram
+  participant M as Mobile_offline
+  participant API
+  participant K as Kafka
+  participant F as Flink
+  participant W as Watermark
+  participant PG as Postgres
+
+  M->>API: COMPLETED event_time_minus_12m
+  API->>K: 201
+  K->>F: record
+  W->>F: already past that time
+  F-->>F: late drop no metric
+  Note over PG: never wrote
+```
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="We need watermarks or windows never close">
+    True. The fix is **lateness + side output + alert**, not lateness 0 and a green UI. Offline clients need a documented **max queue age**.
+  </Accordion>
+  <Accordion title="Idleness was added to fix ‘windows stuck forever’">
+    Correct fix for **empty** partitions. Combined with **aggressive** lateness it will late-fire real traffic on those partitions. Tune idleness vs actual quiet time (nights).
+  </Accordion>
+  <Accordion title="Why 2% not 50%?">
+    Only clients with large offline buffers, or only completes (rare) vs heartbeats (dropped unnoticed). Completes are the ones support can **film**.
+  </Accordion>
+  <Accordion title="Replay from Kafka — processed_events empty for those ids">
+    Safe to sink them **if** you run an **offline repair job** with the same idempotency keys, not a second live consumer group.
+  </Accordion>
+  <Accordion title="Can we set allowedLateness to 7 days?">
+    State size and late window updates explode. Better: on reconnect, API **rewrites** event time to “session” or sends a `SYNC` with bounded skew. Product + protocol, not 7-day windows.
+  </Accordion>
+  <Accordion title="Sink errors are zero so it’s not us">
+    Drops **before** sink don’t error the sink. That’s the point of this mock.
+  </Accordion>
+  <Accordion title="How did this ship for three weeks?">
+    No metric on late drops. SLO was lag and checkpoints — both green. Add `completes_in` vs `completes_out` **by type**.
+  </Accordion>
+  <Accordion title="Event time from the phone is attacker-controlled">
+    Clamp: reject ts in the future > 5 min, reject ts older than retention. Older than lateness → **explicit** 4xx to client so they retry as a **new** event with server time, or DLQ. Don’t silently eat.
+  </Accordion>
+  <Accordion title="Prove one event in a design interview without a cluster">
+    Draw: watermark at 10:20, complete ts 10:05, lateness 10s → drop. That’s the whole incident on a whiteboard.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Land this sentence
+
+> “If it’s in Kafka and not in `processed_events`, Flink **read and discarded** it. I hunt late/idle/filter paths, not broker disk and not sink exceptions.”
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+ | “Kafka lost 2%” | In Kafka, not in processed — operator drop |
+ | “Lag is zero so we’re good” | Completes in vs completes out |
+ | 7-day lateness | Protocol for offline + metrics |
+
+**Warm-up:** [Mock 7](/mocks/07-duplicates-late) · [Mock 9](/mocks/09-observability)

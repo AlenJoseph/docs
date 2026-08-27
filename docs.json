@@ -55,6 +55,17 @@
           "mocks/09-observability",
           "mocks/10-run-it"
         ]
+      },
+      {
+        "group": "Senior debug",
+        "icon": "bug",
+        "pages": [
+          "mocks/debug-01-silent-partition",
+          "mocks/debug-02-checkpoint-spiral",
+          "mocks/debug-03-replay-storm",
+          "mocks/debug-04-store-divergence",
+          "mocks/debug-05-silent-drops"
+        ]
       }
     ]
   },
