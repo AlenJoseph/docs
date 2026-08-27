@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://itza.poc/schemas/struggle.json",
+  "title": "StruggleAndHelpPayloads",
+  "description": "Payload shapes for struggle / copilot client facts",
+  "oneOf": [
+    {
+      "title": "CONCEPT_FLAGGED_CONFUSING",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["concept_id"],
+      "properties": {
+        "concept_id": { "type": "string" },
+        "note": { "type": "string" }
+      }
+    },
+    {
+      "title": "COPILOT_QUESTION_ASKED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["question_text"],
+      "properties": {
+        "question_text": { "type": "string", "minLength": 1 },
+        "concept_id": { "type": "string" },
+        "message_id": { "type": "string" }
+      }
+    },
+    {
+      "title": "COPILOT_FEEDBACK",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["message_id", "helpful"],
+      "properties": {
+        "message_id": { "type": "string" },
+        "helpful": { "type": "boolean" },
+        "comment": { "type": "string" }
+      }
+    }
+  ]
+}

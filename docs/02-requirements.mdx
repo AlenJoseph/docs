@@ -1,0 +1,125 @@
+---
+title: "Requirements"
+description: "Why not write events straight to Postgres — in scope and out of scope."
+sidebarTitle: "02 — Requirements"
+---
+
+What the POC must do, what it must *not* do, and the load-bearing question that justifies the whole pipeline.
+
+---
+
+## The load-bearing question
+
+> **Why can’t we just write learner events directly into PostgreSQL from the API?**
+
+```mermaid
+flowchart TB
+  subgraph simple [Rejected_simple_design]
+    Web1[Web] --> API1[API]
+    API1 --> PG1[PostgreSQL]
+  end
+
+  subgraph chosen [Chosen_event_pipeline]
+    Web2[Web] --> API2[API]
+    API2 --> PGCmd[PostgreSQL_Catalog]
+    API2 --> Kafka[Kafka]
+    Kafka --> Flink[Flink]
+    Flink --> PGState[PostgreSQL_State]
+    Flink --> Neo[Neo4j]
+    Flink --> Analytics[Analytics]
+  end
+```
+
+### What fails in the simple design
+
+| Failure | Why it hurts |
+|---------|----------------|
+| **API crash mid-write** | Partial updates; hard to know what was applied |
+| **No replay** | Cannot rebuild progress after a bad migration or bug |
+| **Mixed write/read load** | Progress heartbeats hammer the same DB the UI reads |
+| **No fan-out** | Graph, analytics, and AI each need their own write path bolted onto the API |
+| **Ordering / late data** | Request handlers do not give you event-time windows and watermarks |
+| **Coupling** | Every new consumer requires changing the hot path |
+
+Kafka + Flink exist so **facts are durable and ordered**, and **projections are rebuildable and fan-out friendly**. Catalog/enrollment still uses Postgres as transactional truth — events do not replace that.
+
+---
+
+## Functional requirements (in scope)
+
+Tied to hops in [00 — End to end](/docs/00-end-to-end).
+
+| ID | Requirement | Hop / artifact |
+|----|-------------|----------------|
+| F1 | Ingest full **learning-event catalog** (course/session, video, reading, quiz, challenge, struggle/help) on one topic `learning.events` | API → Kafka; [03](/docs/03-event-model) |
+| F2 | Preserve **per-learner order** (partition key `learner_id`) | Kafka |
+| F3 | Derive **learner state** (progress, watch time, quiz score, streak, last_active) | Flink → Postgres |
+| F4 | Maintain **learning relationships** (completed, struggles, prerequisites, mastered) | Flink → Neo4j |
+| F5 | Copilot answers using **three sources**: RAG + Postgres state + Neo4j | AI layer |
+| F6 | Support **idempotent** processing of completions/rewards via `event_id` | Flink sinks |
+| F7 | Trace Priya’s session story end-to-end for demos and interviews | Docs / later observability |
+
+---
+
+## Non-functional targets (design targets, not measured SLOs yet)
+
+| ID | Target | Why |
+|----|--------|-----|
+| N1 | **At-least-once** delivery + **idempotent** sinks | Kafka/Flink will redeliver; must not double XP |
+| N2 | **Event-time** correctness with watermarks | Late `VIDEO_PROGRESS` must not corrupt windows |
+| N3 | **Recover Flink** from checkpoint + Kafka retention without losing learner progress | Reliability interview drill |
+| N4 | Design point ~**10K events/sec** (illustrative peak) | Capacity conversation; see [06](/docs/06-capacity) |
+| N5 | Observability of lag, latency, checkpoints, AI cost | JD emphasis; Version 4 |
+
+These are **design targets**. We are not claiming production SLOs until V4 exists.
+
+---
+
+## Out of scope (for now)
+
+| Item | Why deferred |
+|------|----------------|
+| Multi-region / 50 data centers | Slice first; geo is a later scale conversation |
+| Payments / billing | Not needed for learning pipeline story |
+| Full CMS / authoring UX | Catalog can be seeded |
+| LangGraph as the architecture | Optional tool inside AI subsystem later |
+| One topic per event type | Fan-out belongs to Flink |
+| Product analytics noise (impressions, random UI clicks) | Catalog only includes events that change state, graph, rewards, or copilot context |
+| Automatic content generation | Future domain feature ([01](/docs/01-domain)) |
+| Live K8s / Terraform | Version 5 |
+
+---
+
+## Requirement → hop map
+
+```mermaid
+flowchart LR
+  F1[F1_events] --> Kafka
+  F2[F2_order] --> Kafka
+  F3[F3_state] --> Flink
+  F3 --> PG[Postgres]
+  F4[F4_graph] --> Neo4j
+  F5[F5_copilot] --> AI[AI_layer]
+  F6[F6_idempotent] --> Flink
+  N3[N3_recover] --> Kafka
+  N3 --> Flink
+  N5[N5_observe] --> OTel[Observability]
+```
+
+---
+
+## Interview spine (example)
+
+**Situation:** Learners generate high-volume activity; we need progress, graph, and AI context.  
+**Constraint:** Must replay after Flink death; must not double rewards.  
+**Decision:** Immutable events on Kafka; Flink projections; Postgres state; Neo4j relationships.  
+**Trade-off:** Operational complexity vs direct SQL simplicity.  
+**Failure mode:** Hot partition from one learner’s `VIDEO_PROGRESS` heartbeats.  
+**Mitigation:** Discuss synthetic keys / pre-aggregation; monitor skew.  
+**Measurement:** Consumer lag, checkpoint duration, sink error rate (V4).
+
+---
+
+## Next
+
+- Event catalog and schemas: [03 — Event model](/docs/03-event-model)

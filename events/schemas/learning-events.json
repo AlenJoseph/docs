@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://itza.poc/schemas/learning-events.json",
+  "title": "LearningEventEnvelope",
+  "description": "Shared envelope for topic learning.events. Documentation contract, not a live registry.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "event_id",
+    "event_type",
+    "learner_id",
+    "timestamp",
+    "payload"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Idempotency key"
+    },
+    "event_type": {
+      "type": "string",
+      "enum": [
+        "COURSE_ENROLLED",
+        "COURSE_STARTED",
+        "COURSE_COMPLETED",
+        "SESSION_STARTED",
+        "SESSION_ENDED",
+        "VIDEO_STARTED",
+        "VIDEO_PROGRESS",
+        "VIDEO_PAUSED",
+        "VIDEO_RESUMED",
+        "VIDEO_SEEKED",
+        "VIDEO_COMPLETED",
+        "VIDEO_REWATCHED",
+        "ARTICLE_OPENED",
+        "ARTICLE_PROGRESS",
+        "ARTICLE_COMPLETED",
+        "QUIZ_STARTED",
+        "QUIZ_ANSWERED",
+        "QUIZ_HINT_REQUESTED",
+        "QUIZ_COMPLETED",
+        "QUIZ_RETRY",
+        "CHALLENGE_STARTED",
+        "CHALLENGE_COMPLETED",
+        "CONCEPT_FLAGGED_CONFUSING",
+        "COPILOT_QUESTION_ASKED",
+        "COPILOT_FEEDBACK"
+      ]
+    },
+    "learner_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "content_id": {
+      "type": ["string", "null"]
+    },
+    "course_id": {
+      "type": ["string", "null"]
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Event time (when it happened)"
+    },
+    "payload": {
+      "type": "object",
+      "description": "Type-specific payload; see family schemas"
+    }
+  }
+}

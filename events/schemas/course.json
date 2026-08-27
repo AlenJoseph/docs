@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://itza.poc/schemas/course.json",
+  "title": "CourseAndSessionPayloads",
+  "description": "Payload shapes for course and session client facts",
+  "oneOf": [
+    {
+      "title": "COURSE_ENROLLED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["course_id"],
+      "properties": {
+        "course_id": { "type": "string" },
+        "enrolled_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    {
+      "title": "COURSE_STARTED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["course_id"],
+      "properties": {
+        "course_id": { "type": "string" }
+      }
+    },
+    {
+      "title": "COURSE_COMPLETED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["course_id"],
+      "properties": {
+        "course_id": { "type": "string" },
+        "source": {
+          "type": "string",
+          "enum": ["flink_derived", "client_confirmation"]
+        }
+      }
+    },
+    {
+      "title": "SESSION_STARTED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id"],
+      "properties": {
+        "session_id": { "type": "string" },
+        "client": { "type": "string" }
+      }
+    },
+    {
+      "title": "SESSION_ENDED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id"],
+      "properties": {
+        "session_id": { "type": "string" },
+        "duration_seconds": { "type": "integer", "minimum": 0 }
+      }
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://itza.poc/schemas/challenge.json",
+  "title": "ChallengePayloads",
+  "description": "Payload shapes for challenge client facts",
+  "oneOf": [
+    {
+      "title": "CHALLENGE_STARTED",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "difficulty": { "type": "string" }
+      }
+    },
+    {
+      "title": "CHALLENGE_COMPLETED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["passed"],
+      "properties": {
+        "passed": { "type": "boolean" },
+        "score": { "type": "number" },
+        "elapsed_ms": { "type": "integer", "minimum": 0 }
+      }
+    }
+  ]
+}

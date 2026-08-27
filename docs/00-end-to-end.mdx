@@ -1,0 +1,283 @@
+---
+title: "End to end"
+description: "Priya's full learning session through every hop of the pipeline."
+sidebarTitle: "00 — End to end"
+---
+
+If you read only one document, read this. It walks one learner through every hop of the POC so you understand the system **in and out**.
+
+---
+
+## 1. The product moment
+
+**Priya** (`learner-123`) is enrolled in **Intro Biology** (`intro-biology`). She:
+
+1. Opens an app session
+2. Plays video `photosynthesis-101` (pauses, resumes, finishes)
+3. Takes quiz `light-dependent-reactions-q1` (uses a hint, answers wrong once, scores **68%**)
+4. Flags the concept as confusing
+5. Asks the copilot: *“I don’t understand photosynthesis.”*
+
+Every meaningful action becomes a named event on topic `learning.events`, partitioned by `learner_id`. Flink turns that stream into **Postgres learner state** and **Neo4j relationships**. The copilot reads those stores plus RAG — not a naked LLM.
+
+---
+
+## 2. Happy-path sequence (named events)
+
+```mermaid
+sequenceDiagram
+  actor Priya
+  participant Web as WebClient
+  participant API as API_Backend
+  participant PGCmd as PostgreSQL_Catalog
+  participant Kafka as Kafka_learning_events
+  participant Flink as Flink
+  participant PGState as PostgreSQL_LearnerState
+  participant Neo as Neo4j
+  participant Orch as AI_Orchestrator
+  participant RAG as RAG_Corpus
+  participant LLM as LLM
+
+  Note over Priya,PGCmd: Enrollment already done earlier COURSE_ENROLLED
+  Priya->>Web: Open app
+  Web->>API: SESSION_STARTED
+  API->>Kafka: SESSION_STARTED
+
+  Priya->>Web: Play photosynthesis-101
+  Web->>API: VIDEO_STARTED
+  API->>Kafka: VIDEO_STARTED
+  Web->>API: VIDEO_PROGRESS position 120
+  API->>Kafka: VIDEO_PROGRESS
+  Web->>API: VIDEO_PAUSED
+  API->>Kafka: VIDEO_PAUSED
+  Web->>API: VIDEO_RESUMED
+  API->>Kafka: VIDEO_RESUMED
+  Web->>API: VIDEO_PROGRESS position 342
+  API->>Kafka: VIDEO_PROGRESS
+  Web->>API: VIDEO_COMPLETED
+  API->>Kafka: VIDEO_COMPLETED
+
+  Priya->>Web: Start quiz
+  Web->>API: QUIZ_STARTED
+  API->>Kafka: QUIZ_STARTED
+  Web->>API: QUIZ_HINT_REQUESTED
+  API->>Kafka: QUIZ_HINT_REQUESTED
+  Web->>API: QUIZ_ANSWERED incorrect
+  API->>Kafka: QUIZ_ANSWERED
+  Web->>API: QUIZ_ANSWERED correct
+  API->>Kafka: QUIZ_ANSWERED
+  Web->>API: QUIZ_COMPLETED score 68
+  API->>Kafka: QUIZ_COMPLETED
+
+  Priya->>Web: Flag concept confusing
+  Web->>API: CONCEPT_FLAGGED_CONFUSING
+  API->>Kafka: CONCEPT_FLAGGED_CONFUSING
+
+  Kafka->>Flink: Consume keyed by learner_id
+  Flink->>PGState: Upsert progress watch_time quiz_score
+  Flink->>Neo: COMPLETED Video STRUGGLES_WITH Concept
+
+  Priya->>Web: Ask copilot about photosynthesis
+  Web->>API: COPILOT_QUESTION_ASKED
+  API->>Kafka: COPILOT_QUESTION_ASKED
+  API->>Orch: Answer request
+  Orch->>RAG: Retrieve photosynthesis lesson
+  Orch->>PGState: Read learner state
+  Orch->>Neo: Read prerequisites and struggles
+  Orch->>LLM: Prompt with three contexts
+  LLM-->>Orch: Grounded answer
+  Orch-->>Web: Copilot response
+  Web-->>Priya: Explanation + chlorophyll prerequisite
+```
+
+### Events in order (this session)
+
+| # | `event_type` | What it means |
+|---|--------------|---------------|
+| 1 | `SESSION_STARTED` | App session open (streak / DAU) |
+| 2 | `VIDEO_STARTED` | Play pressed |
+| 3 | `VIDEO_PROGRESS` | Heartbeat @ 120s |
+| 4 | `VIDEO_PAUSED` | Pause |
+| 5 | `VIDEO_RESUMED` | Resume |
+| 6 | `VIDEO_PROGRESS` | Heartbeat @ 342s |
+| 7 | `VIDEO_COMPLETED` | Finished video |
+| 8 | `QUIZ_STARTED` | Quiz open |
+| 9 | `QUIZ_HINT_REQUESTED` | Struggle signal |
+| 10–11 | `QUIZ_ANSWERED` | Per-question results |
+| 12 | `QUIZ_COMPLETED` | Score 68% |
+| 13 | `CONCEPT_FLAGGED_CONFUSING` | Explicit struggle |
+| 14 | `COPILOT_QUESTION_ASKED` | Help request |
+
+Earlier (not in this session): `COURSE_ENROLLED`. Flink may also materialize pipeline effects such as progress upserts and `STRUGGLES_WITH` edges (see [03 — Event model](/docs/03-event-model)).
+
+---
+
+## 3. Hop by hop — In / Out / Why / If missing
+
+Use this shape everywhere: **Purpose → Why not simpler → In → Out → Failure if missing**.
+
+### Web client
+
+| | |
+|--|--|
+| **Purpose** | Capture learner intent and playback/quiz UI signals |
+| **Why not simpler** | Server cannot invent “paused at 200s” without the client |
+| **In** | User gestures (play, seek, answer, ask) |
+| **Out** | HTTPS calls carrying candidate events |
+| **If missing** | No learning signal; pipeline is empty |
+
+### API / Backend
+
+| | |
+|--|--|
+| **Purpose** | Auth boundary, validate payloads, accept commands, publish events |
+| **Why not simpler** | Browser must not write Kafka or Flink state directly |
+| **In** | Authenticated requests + catalog lookups |
+| **Out** | Commands to Postgres (enrollment, etc.); events to Kafka |
+| **If missing** | No trust boundary; invalid or spoofed events |
+
+### PostgreSQL (catalog / commands)
+
+| | |
+|--|--|
+| **Purpose** | Transactional truth: users, courses, enrollment, content metadata |
+| **Why not simpler** | Event stream is the wrong place for “is Priya enrolled?” as a source of write |
+| **In** | API writes (enroll, publish content metadata) |
+| **Out** | Reads for API authorization and enrichment |
+| **If missing** | No durable account/course model |
+
+### Kafka (`learning.events`)
+
+| | |
+|--|--|
+| **Purpose** | Durable buffer, per-learner order, replay after failure, fan-out to consumers |
+| **Why not simpler** | Direct Postgres inserts from the API: no replay, mixed OLTP + analytics, hard fan-out to graph/AI |
+| **In** | Validated events from API (and later other producers) |
+| **Out** | Ordered stream per partition key `learner_id` |
+| **If missing** | Lose events when Flink dies; cannot rebuild state |
+
+### Flink
+
+| | |
+|--|--|
+| **Purpose** | Event-time processing: derive progress, watch time, scores, struggle signals |
+| **Why not simpler** | API request handlers are a poor place for windows, late data, and keyed state |
+| **In** | Kafka events keyed by `learner_id` |
+| **Out** | Upserts to Postgres learner state; relationship writes to Neo4j; optional analytics |
+| **If missing** | Only raw events; UI/copilot lack coherent “current state” |
+
+### PostgreSQL (learner state)
+
+| | |
+|--|--|
+| **Purpose** | **Current** progress, watch time, quiz score, streak, last_active |
+| **Why not simpler** | Replaying the whole Kafka topic on every page load is too slow |
+| **In** | Flink sinks (idempotent upserts) |
+| **Out** | API dashboard reads; copilot learner tool |
+| **If missing** | No fast “where is Priya?” answer |
+
+### Neo4j
+
+| | |
+|--|--|
+| **Purpose** | Relationships: completed videos, struggles, prerequisites, taught-by |
+| **Why not simpler** | Multi-hop “what must I learn before chlorophyll?” explodes as SQL joins |
+| **In** | Flink graph projections; curated concept edges |
+| **Out** | Copilot graph tool; personalization |
+| **If missing** | Copilot cannot reason about prerequisites or struggle edges |
+
+### RAG + tools + LLM (copilot)
+
+| | |
+|--|--|
+| **Purpose** | Ground answers in lesson content **and** this learner’s state/graph |
+| **Why not simpler** | “GPT alone” hallucinates; “vector DB alone” ignores that Priya scored 68% |
+| **In** | Question + RAG chunks + Postgres row + Neo4j neighborhood |
+| **Out** | Response to Priya; optional `COPILOT_FEEDBACK` later |
+| **If missing** | Generic chatbot, not a learning copilot |
+
+### Observability
+
+| | |
+|--|--|
+| **Purpose** | Make Kafka lag, Flink checkpoints, API latency, AI cost visible |
+| **Why not simpler** | Logs-only is not enough for streaming SLOs the JD cares about |
+| **In** | Metrics, traces, logs from every hop |
+| **Out** | Dashboards and alerts |
+| **If missing** | Pipeline is a black box in the interview demo |
+
+---
+
+## 4. What the copilot returns for Priya
+
+When Priya asks *“I don’t understand photosynthesis.”* the orchestrator gathers:
+
+```mermaid
+flowchart LR
+  Q[Question] --> Orch[Orchestrator]
+  Orch --> RAG[RAG]
+  Orch --> PG[Postgres]
+  Orch --> Neo[Neo4j]
+  RAG -->|"photosynthesis lesson transcript"| Orch
+  PG -->|"quiz 68 percent weak light-dependent"| Orch
+  Neo -->|"STRUGGLES_WITH light-dependent requires chlorophyll"| Orch
+  Orch --> LLM
+  LLM --> Ans[Grounded reply]
+```
+
+**Example grounded answer (illustrative):**
+
+> You’ve finished the photosynthesis video and scored 68% on light-dependent reactions — especially the chlorophyll step. Chlorophyll is a prerequisite for that topic. Here’s a short explanation from the lesson… Want a 2-minute rewatch of that segment?
+
+That is **AI + system design**, not “we connected GPT to a vector DB.”
+
+---
+
+## 5. Who writes / who reads each store
+
+```mermaid
+flowchart TB
+  API[API]
+  Flink[Flink]
+  Copilot[Copilot_read_only]
+  UI[UI_reads]
+
+  API -->|write catalog enrollment| PGCmd[PostgreSQL_Catalog]
+  API -->|publish| Kafka[Kafka]
+  Flink -->|consume| Kafka
+  Flink -->|write learner state| PGState[PostgreSQL_LearnerState]
+  Flink -->|write relationships| Neo[Neo4j]
+  UI --> PGCmd
+  UI --> PGState
+  Copilot --> PGState
+  Copilot --> Neo
+  Copilot --> RAG[RAG_Corpus]
+```
+
+| Store | Writers | Readers |
+|-------|---------|---------|
+| Postgres catalog | API | API, UI |
+| Kafka | API | Flink (+ later consumers) |
+| Postgres learner state | Flink | UI, Copilot |
+| Neo4j | Flink (+ content curators) | Copilot, personalization |
+| RAG corpus | Content ingestion (later) | Copilot |
+
+---
+
+## 6. What we are not building yet
+
+Marked so the diagram does not over-promise:
+
+- Live Kafka / Flink / K8s / Terraform (see version ladder in [README](/))
+- Multi-region, 50 data centers, payments, full CMS
+- LangGraph as the *architecture* (optional internal orchestrator later)
+- Automatic content generation pipeline (domain future, [01 — Domain](/docs/01-domain))
+- One Kafka topic per event type (rejected — see [03](/docs/03-event-model) / [ADRs](/docs/decisions))
+
+---
+
+## Next
+
+- Business shape: [01 — Domain](/docs/01-domain)
+- Why the pipeline exists: [02 — Requirements](/docs/02-requirements)
+- Full event catalog: [03 — Event model](/docs/03-event-model)

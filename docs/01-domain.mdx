@@ -1,0 +1,164 @@
+---
+title: "Domain model"
+description: "Accounts, Learning, and the AI overlay on the Learner Model."
+sidebarTitle: "01 — Domain"
+---
+
+Business architecture for the POC. Technical hops live in [00 — End to end](/docs/00-end-to-end) and [04 — Architecture](/docs/04-architecture).
+
+---
+
+## Purpose
+
+Model a **learning platform** with two product pillars (**Accounts**, **Learning**) and an **AI overlay** that sits on a shared **Learner Model**. Progress and rewards are **derived** from activity events — they are not the source of truth.
+
+---
+
+## Business shape
+
+```mermaid
+flowchart TB
+  POC[ITZA_POC]
+  POC --> Accounts
+  POC --> Learning
+
+  Accounts --> UserProfile[User_Profile]
+
+  Learning --> Course
+  Course --> Video
+  Course --> Article
+  Course --> Quiz
+  Course --> Challenge
+  Video --> UserActivity[User_Activity]
+  Article --> UserActivity
+  Quiz --> UserActivity
+  Challenge --> UserActivity
+  UserActivity --> Progress
+  Progress --> Rewards
+```
+
+### Accounts
+
+| | |
+|--|--|
+| **Purpose** | Identity and profile |
+| **Owns (in)** | `learner_id`, profile fields, auth identity linkage |
+| **Out** | Others may *read* learner id / display name; they do not invent identity |
+| **Why split** | Learning events must not be the place you create users |
+
+### Learning
+
+| | |
+|--|--|
+| **Purpose** | Courses, content items, activity, derived progress and rewards |
+| **Owns (in)** | Course structure; content ids; activity event stream; derived progress/rewards |
+| **Out** | Current progress for UI; relationships for AI/personalization |
+| **Why split** | Catalog changes (publish a video) are commands; watching is an event stream |
+
+#### Content hierarchy (POC)
+
+```text
+Course (intro-biology)
+  └── Video (photosynthesis-101)
+  └── Quiz (light-dependent-reactions-q1)
+  └── (optional) Article / Challenge
+```
+
+#### Activity vs progress (critical distinction)
+
+```mermaid
+flowchart LR
+  Activity[Activity_events_immutable]
+  Progress[Progress_derived_state]
+  Rewards[Rewards_derived]
+  Activity --> Progress
+  Progress --> Rewards
+```
+
+| Concept | Role | Store |
+|---------|------|-------|
+| **Activity** | What happened (`VIDEO_COMPLETED`, `QUIZ_ANSWERED`, …) | Kafka (source of truth for “what happened”) |
+| **Progress** | Where the learner is *now* (42%, 18m watch, streak) | Postgres learner state (derived) |
+| **Rewards** | XP / badges earned from completions | Postgres (+ idempotent keys); optional named pipeline fact |
+
+**You do not treat “progress %” as the source of truth.** If state is wrong, you rebuild from events (given retention and idempotent sinks).
+
+---
+
+## AI overlay
+
+```mermaid
+flowchart TB
+  AI[AI]
+  AI --> Copilot
+  AI --> Personalization
+  AI --> ContentAI[Content_AI]
+  Copilot --> LearnerModel[Learner_Model]
+  Personalization --> LearnerModel
+  ContentAI --> LearnerModel
+  LearnerModel --> PG[Postgres_state]
+  LearnerModel --> Neo[Neo4j_graph]
+  LearnerModel --> RAG[RAG_corpus]
+```
+
+| Capability | Purpose | In | Out | Why not “just GPT” |
+|------------|---------|----|-----|---------------------|
+| **Copilot** | Answer learner questions in context | Question + RAG + state + graph | Grounded reply | Generic answers ignore 68% quiz score |
+| **Personalization** | Next content / re-engagement | State + graph + recent activity | Recommendations | Needs structured learner model |
+| **Content AI** | Future: generate experiences from knowledge | Source docs / video | Quizzes, challenges | See future pipeline below |
+
+Learner Model is **not** a single database. It is the composition of Postgres state + Neo4j relationships + content retrieval.
+
+---
+
+## Why not one store / one service
+
+| Temptation | Failure |
+|------------|---------|
+| Everything in Postgres tables | Prerequisites and struggle graphs become painful joins; high write fan-in from progress heartbeats |
+| Everything in Neo4j | “course_progress = 42%” and transactional enrollment are awkward in a graph |
+| Everything in the API process | No replay, no backpressure isolation, no independent scale for streaming |
+| Everything in the LLM | No durable progress, no audit of what Priya did |
+
+Bounded contexts keep **commands** (enroll), **facts** (events), **projections** (state/graph), and **generation** (AI) separable.
+
+---
+
+## Future: automatic content (out of V1–V3)
+
+Strong AI story later — **not** required for the vertical slice:
+
+```mermaid
+flowchart TB
+  Source[Source_PDF_Article_Video]
+  Source --> Ingest[Ingestion]
+  Ingest --> Extract[Extract_concepts]
+  Extract --> KG[Knowledge_Graph]
+  KG --> Gen[Content_Generator]
+  Gen --> VideoOut[Video]
+  Gen --> QuizOut[Quiz]
+  Gen --> ChallengeOut[Challenge]
+  Gen --> Eval[AI_Evaluation]
+  Eval --> Human[Human_Approval]
+  Human --> Publish[Publish]
+```
+
+**Why it matters later:** content becomes a structured knowledge model; many learning experiences are generated from that model. Label this **future** so interviews stay honest about current POC scope.
+
+---
+
+## Running example (domain terms)
+
+| Domain object | Id |
+|---------------|-----|
+| Learner | `learner-123` (Priya) |
+| Course | `intro-biology` |
+| Video | `photosynthesis-101` |
+| Quiz | `light-dependent-reactions-q1` |
+| Concept (graph) | e.g. `light-dependent-reactions`, `chlorophyll` |
+
+---
+
+## Next
+
+- Requirements and “why Kafka”: [02 — Requirements](/docs/02-requirements)

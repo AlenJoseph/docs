@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://itza.poc/schemas/video.json",
+  "title": "VideoPayloads",
+  "description": "Payload shapes for video client facts",
+  "oneOf": [
+    {
+      "title": "VIDEO_STARTED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["position_seconds"],
+      "properties": {
+        "position_seconds": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "title": "VIDEO_PROGRESS",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["position_seconds"],
+      "properties": {
+        "position_seconds": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "title": "VIDEO_PAUSED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["position_seconds"],
+      "properties": {
+        "position_seconds": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "title": "VIDEO_RESUMED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["position_seconds"],
+      "properties": {
+        "position_seconds": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "title": "VIDEO_SEEKED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from_seconds", "to_seconds"],
+      "properties": {
+        "from_seconds": { "type": "integer", "minimum": 0 },
+        "to_seconds": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "title": "VIDEO_COMPLETED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["duration_seconds"],
+      "properties": {
+        "duration_seconds": { "type": "integer", "minimum": 0 },
+        "watched_seconds": { "type": "integer", "minimum": 0 }
+      }
+    },
+    {
+      "title": "VIDEO_REWATCHED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attempt"],
+      "properties": {
+        "attempt": { "type": "integer", "minimum": 2 },
+        "position_seconds": { "type": "integer", "minimum": 0 }
+      }
+    }
+  ]
+}

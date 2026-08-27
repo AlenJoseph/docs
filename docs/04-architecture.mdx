@@ -1,0 +1,148 @@
+---
+title: "Architecture"
+description: "Runtime boxes, infrastructure, and the V1–V5 build ladder."
+sidebarTitle: "04 — Architecture"
+---
+
+Runtime shape of the POC and the order we build it. Every box: **purpose, in, out, dependency**.
+
+---
+
+## Runtime view
+
+```mermaid
+flowchart TB
+  Web[WebClient]
+  API[API_Backend]
+  PGCmd[PostgreSQL_Catalog]
+  Kafka[Kafka_learning_events]
+  Flink[Flink_Jobs]
+  PGState[PostgreSQL_LearnerState]
+  Neo4j[Neo4j]
+  Analytics[Analytics]
+  Orch[AI_Orchestrator]
+  RAG[RAG_tool]
+  LearnerTool[Learner_state_tool]
+  GraphTool[Graph_tool]
+  LLM[LLM]
+  Copilot[AI_Copilot]
+
+  Web --> API
+  API --> PGCmd
+  API --> Kafka
+  Kafka --> Flink
+  Flink --> PGState
+  Flink --> Neo4j
+  Flink --> Analytics
+  Web --> Copilot
+  Copilot --> Orch
+  Orch --> RAG
+  Orch --> LearnerTool
+  Orch --> GraphTool
+  LearnerTool --> PGState
+  GraphTool --> Neo4j
+  Orch --> LLM
+  LLM --> Copilot
+```
+
+### Per box
+
+| Box | Purpose | In | Out | Depends on |
+|-----|---------|----|-----|------------|
+| **Web client** | Capture activity; show progress; ask copilot | User gestures | API / copilot requests | API |
+| **API** | Auth, validate, commands + publish events | HTTP | Postgres catalog writes; Kafka events | Postgres catalog, Kafka |
+| **PostgreSQL catalog** | Users, courses, enrollment, content metadata | API commands | Reads for API/UI | — |
+| **Kafka** | Durable ordered buffer / replay | Events | Stream to consumers | — |
+| **Flink** | Event-time derive state and graph signals | Kafka | Sinks to Postgres / Neo4j / analytics | Kafka |
+| **PostgreSQL learner state** | Current progress, scores, streak | Flink | UI + learner tool | Flink |
+| **Neo4j** | Relationships | Flink (+ curated edges) | Graph tool | Flink |
+| **Analytics** | Aggregates / warehouse (optional sink) | Flink | Reports | Flink |
+| **AI orchestrator** | Route tools, build prompt | Question | LLM call | Tools |
+| **RAG / learner / graph tools** | Retrieve three contexts | Queries | Chunks / rows / paths | Stores |
+| **LLM** | Generate grounded answer | Prompt | Text | Orchestrator |
+| **Copilot** | Product UX for help | Learner question | Answer (+ feedback event) | Orchestrator |
+
+**LangGraph** (if used later) is an *internal* orchestration mechanism inside the AI subsystem — **not** the system architecture.
+
+---
+
+## Infrastructure (surrounds everything — built last)
+
+```mermaid
+flowchart TB
+  subgraph runtime [Application_runtime]
+    App[API_Flink_AI]
+  end
+  subgraph infra [Infrastructure]
+    TF[Terraform]
+    K8s[Kubernetes]
+    OTel[OpenTelemetry]
+    Prom[Prometheus]
+    Graf[Grafana]
+    Logs[Logging_Alerting]
+  end
+  TF --> K8s
+  K8s --> App
+  App --> OTel
+  OTel --> Prom
+  Prom --> Graf
+  App --> Logs
+```
+
+Purpose: provision, schedule, and **observe**. Without V1–V3 working, this is empty ceremony.
+
+---
+
+## Build order (versions)
+
+```mermaid
+flowchart LR
+  V1["V1 durable events and state"]
+  V2["V2 Neo4j relationships"]
+  V3["V3 RAG Copilot"]
+  V4["V4 Observability"]
+  V5["V5 K8s Terraform"]
+  V1 --> V2 --> V3 --> V4 --> V5
+```
+
+| Version | Scope | Capability unlocked | Why previous was not enough |
+|---------|-------|---------------------|------------------------------|
+| **V1** | API → Kafka → Flink → Postgres state | Ordered facts + derived progress | Direct SQL cannot replay/fan-out |
+| **V2** | Flink → Neo4j | Prerequisites / struggles / completed | SQL is the wrong shape for multi-hop learning graphs |
+| **V3** | Learner state + graph + RAG → Copilot | Grounded personalized help | Vector DB alone ignores *this* learner |
+| **V4** | OTel, Prometheus, Grafana, alerts | Show pipeline health | Streaming without lag/checkpoint visibility fails the JD |
+| **V5** | Docker → K8s → Terraform | How you would run it | Infra without a slice is resume theater |
+
+---
+
+## Data movement summary
+
+```mermaid
+flowchart LR
+  Cmd[Commands] --> Catalog[Catalog_Postgres]
+  Facts[Events] --> Kafka
+  Kafka --> Derive[Flink_derive]
+  Derive --> State[State_Postgres]
+  Derive --> Rel[Relationships_Neo4j]
+  State --> ReadPath[UI_and_Copilot]
+  Rel --> ReadPath
+  RAG[RAG] --> ReadPath
+```
+
+---
+
+## What we reject at architecture level
+
+| Rejected | Why |
+|----------|-----|
+| API writes progress directly and “maybe” publishes events | Dual-write races; Flink no longer source of projection |
+| Neo4j as sole system of record | Enrollment and scalar progress are awkward |
+| Copilot calls LLM with question only | Not a learning system |
+| Building V5 before V1 | No story to defend |
+
+---
+
+## Next
+
+- Store schemas and who writes them: [05 — Data model](/docs/05-data-model)
+- Decisions: [decisions.md](/docs/decisions)

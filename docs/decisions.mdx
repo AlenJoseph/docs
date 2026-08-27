@@ -1,0 +1,269 @@
+---
+title: "Architecture decisions"
+description: "ADR-001 through ADR-007 with chosen vs rejected options."
+sidebarTitle: "Decisions"
+---
+
+Each ADR: **context → options → decision → in/out consequences → interview challenge**.
+
+Illustrative numbers are assumptions, not claims about ITZA production.
+
+---
+
+## ADR-001: Kafka partition key = `learner_id`
+
+### Context
+
+Learner activity spans many event types. Reconstructing progression requires ordered facts per learner.
+
+### Options
+
+```mermaid
+flowchart LR
+  subgraph chosen [Chosen]
+    A[key_learner_id]
+  end
+  subgraph rejected [Rejected]
+    B[random_key]
+    C[key_content_id]
+    D[key_learner_plus_bucket]
+  end
+```
+
+| Option | Pros | Cons |
+|--------|------|------|
+| `learner_id` | Per-learner order across types | Hot partitions possible |
+| Random | Even load | Breaks order (`COMPLETED` before `STARTED`) |
+| `content_id` | Content-local order | Mixes learners; bad for learner state |
+| `learner_id + bucket` | Spreads hot learners | Weakens strict order |
+
+### Decision
+
+**Partition by `learner_id`.**
+
+### Consequences
+
+- **In:** Flink `keyBy(learner_id)` aligns with Kafka partitions for locality of ordering.
+- **Out:** Must discuss hot partitions when `VIDEO_PROGRESS` dominates.
+
+### Defend when challenged
+
+> “What if one learner is enormous?” — Monitor skew; client-side heartbeat aggregation; consider synthetic buckets if order can move to event-time; never pretend random keys are free.
+
+---
+
+## ADR-002: PostgreSQL is the learner-state store
+
+### Context
+
+UI and copilot need fast “where is Priya now?” reads. Replaying Kafka on every request is too slow.
+
+### Options
+
+```mermaid
+flowchart LR
+  Chosen[PostgreSQL_state] 
+  Alt1[Redis_only]
+  Alt2[Neo4j_only]
+  Alt3[Kafka_replay_on_read]
+```
+
+| Option | Why not (or when) |
+|--------|-------------------|
+| Postgres | **Chosen** — scalar state, upserts, constraints |
+| Redis only | Great cache; weaker durable source of projected truth for POC |
+| Neo4j only | Awkward for progress %, scores, streaks |
+| Replay on read | Latency and cost explode |
+
+### Decision
+
+**Flink sinks upsert into PostgreSQL `learner_course_state`.**
+
+### Consequences
+
+- **In:** Clear read model for dashboards and learner tool.
+- **Out:** Must keep sinks idempotent; state is a projection, not the event log.
+
+### Defend when challenged
+
+> “Why not Neo4j for everything?” — Relationships yes; `progress_percent = 42` no.
+
+---
+
+## ADR-003: Neo4j stores relationship-heavy knowledge
+
+### Context
+
+Copilot and personalization need prerequisites, struggles, and taught-by links.
+
+### Options
+
+```mermaid
+flowchart TB
+  Chosen[Neo4j_graph]
+  SQL[SQL_adjacency_tables]
+  Embed[Embeddings_only]
+```
+
+| Option | Failure mode |
+|--------|--------------|
+| Neo4j | **Chosen** for multi-hop |
+| SQL many-to-many | Join explosion for “path to concept” |
+| Embeddings only | Similarity ≠ curriculum prerequisite |
+
+### Decision
+
+**Neo4j for learning relationships; curated `PREREQUISITE_OF` / `TAUGHT_BY`; Flink writes `COMPLETED` / `STRUGGLES_WITH` / `MASTERED`.**
+
+### Consequences
+
+- **In:** Natural graph questions for the copilot tool.
+- **Out:** Dual-store ops; must document who writes which edge.
+
+### Defend when challenged
+
+> Show Priya: 68% quiz + `STRUGGLES_WITH` + chlorophyll prerequisite — SQL version is ugly; graph version is the point.
+
+---
+
+## ADR-004: Events are immutable
+
+### Context
+
+Need auditability and rebuildability. Mutating “the progress row” as truth loses history.
+
+### Options
+
+```mermaid
+flowchart LR
+  Immutable[Append_only_events]
+  Mutable[Update_in_place_rows]
+```
+
+### Decision
+
+**Events are append-only facts.** Corrections are new events (or explicit compensating facts), not edits of old payloads.
+
+### Consequences
+
+- **In:** Replay rebuilds projections; `event_id` stays stable.
+- **Out:** Storage cost; schema evolution must be backward compatible.
+
+### Defend when challenged
+
+> “How do you fix a bad client bug?” — Deploy fix; optionally emit corrections; rebuild projection from retained log — don’t rewrite history silently.
+
+---
+
+## ADR-005: At-least-once processing + idempotent sinks
+
+### Context
+
+Kafka + Flink checkpoints imply redelivery after failure. Rewards must not double.
+
+### Options
+
+```mermaid
+flowchart TB
+  A[At_least_once_plus_idempotent]
+  B[Exactly_once_everywhere]
+  C[At_most_once]
+```
+
+| Option | Trade-off |
+|--------|-----------|
+| At-least-once + idempotent | **Chosen** for POC clarity and sink practicality |
+| End-to-end exactly-once | Powerful but heavier (transactions, sink support) |
+| At-most-once | Can lose progress — unacceptable |
+
+### Decision
+
+**Assume redelivery. Deduplicate with `processed_events(event_id)` and `learner_rewards(reward_key)`.**
+
+### Consequences
+
+- **In:** Duplicate `VIDEO_COMPLETED` does not grant two rewards.
+- **Out:** Every sink path must be designed for duplicates.
+
+### Defend when challenged
+
+> Walk duplicate completion scenario from [07 — Reliability](/docs/07-reliability).
+
+---
+
+## ADR-006: AI retrieval = graph + vector + learner state
+
+### Context
+
+JD expects AI with real learner context, not a chatbot bolted on.
+
+### Options
+
+```mermaid
+flowchart LR
+  Chosen[RAG_plus_Postgres_plus_Neo4j]
+  OnlyRAG[RAG_only]
+  OnlyLLM[LLM_only]
+```
+
+### Decision
+
+**Copilot orchestrator always has three tools: RAG, learner state, graph.**
+
+### Consequences
+
+- **In:** Answers can cite lesson text, 68% score, and prerequisites.
+- **Out:** More moving parts; need timeouts/fallbacks per tool (later).
+
+### Defend when challenged
+
+> Contrast generic GPT answer vs Priya’s grounded answer in [00](/docs/00-end-to-end).
+
+---
+
+## ADR-007: Event time + watermarks
+
+### Context
+
+Events can arrive late or out of order relative to wall clock:
+
+```text
+10:01 VIDEO_STARTED
+10:05 VIDEO_COMPLETED
+10:03 VIDEO_PROGRESS   ← late
+```
+
+### Options
+
+```mermaid
+flowchart LR
+  EventTime[Event_time_watermarks]
+  ProcTime[Processing_time_only]
+```
+
+### Decision
+
+**Process with event time and watermarks** (allowed lateness tuned in implementation). Processing-time-only is insufficient for correctness interviews.
+
+### Consequences
+
+- **In:** Windows close based on event time progress; late data policy is explicit.
+- **Out:** Idle partitions need idleness timeouts so watermarks don’t stall.
+
+### Defend when challenged
+
+> Draw the late `VIDEO_PROGRESS` timeline; explain watermark = max_event_time − lateness; mention idle Kafka partitions.
+
+---
+
+## Index
+
+| ADR | Decision |
+|-----|----------|
+| 001 | Partition by `learner_id` |
+| 002 | Postgres learner-state store |
+| 003 | Neo4j for relationships |
+| 004 | Immutable events |
+| 005 | At-least-once + idempotent |
+| 006 | Triple retrieval for AI |
+| 007 | Event time + watermarks |

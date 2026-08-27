@@ -1,0 +1,198 @@
+---
+title: "Data model"
+description: "Postgres state vs Neo4j relationships vs RAG corpus."
+sidebarTitle: "05 — Data model"
+---
+
+**Postgres = state. Neo4j = relationships. RAG = content chunks.** The copilot reads all three.
+
+---
+
+## Why three shapes
+
+```mermaid
+flowchart TB
+  Events[Kafka_events]
+  Events --> Flink
+  Flink --> PG[PostgreSQL_scalar_state]
+  Flink --> Neo[Neo4j_relationships]
+  Content[Lesson_text_transcripts] --> RAG[Vector_RAG_corpus]
+
+  PG -->|"course_progress 42 percent"| Copilot
+  Neo -->|"PREREQUISITE_OF chlorophyll"| Copilot
+  RAG -->|"photosynthesis explanation"| Copilot
+```
+
+| Store | Right question | Wrong question |
+|-------|----------------|----------------|
+| **Postgres** | What is Priya’s course progress *now*? | What must I learn before chlorophyll? |
+| **Neo4j** | What concepts does this video teach? What does she struggle with? | What is her exact quiz score as an OLTP row? |
+| **RAG** | Which lesson paragraphs explain photosynthesis? | Is she enrolled? |
+
+SQL is the wrong shape for multi-hop prerequisites. A graph is the wrong shape for “`course_progress = 42%`” as the primary read model.
+
+---
+
+## PostgreSQL
+
+### Catalog (API writes)
+
+Illustrative tables:
+
+```text
+learners(learner_id PK, display_name, created_at)
+courses(course_id PK, title, ...)
+content_items(content_id PK, course_id FK, type, title, ...)
+enrollments(learner_id, course_id, enrolled_at)  -- unique(learner_id, course_id)
+```
+
+| | |
+|--|--|
+| **Writers** | API |
+| **Readers** | API, UI |
+
+### Learner state (Flink writes)
+
+```text
+learner_course_state(
+  learner_id,
+  course_id,
+  progress_percent,
+  watch_time_seconds,
+  videos_completed,
+  last_quiz_score,
+  streak_days,
+  last_active_at,
+  updated_at,
+  PRIMARY KEY (learner_id, course_id)
+)
+
+processed_events(
+  event_id PK,
+  processed_at
+)  -- idempotency
+
+learner_rewards(
+  reward_key PK,   -- e.g. learner_id + content_id + reward_type
+  learner_id,
+  earned_at,
+  source_event_id
+)
+```
+
+| | |
+|--|--|
+| **Writers** | Flink sinks (upsert + insert-ignore on `event_id` / `reward_key`) |
+| **Readers** | UI dashboard, copilot learner tool |
+
+Example after Priya’s session (illustrative):
+
+| Field | Value |
+|-------|-------|
+| `learner_id` | `learner-123` |
+| `course_id` | `intro-biology` |
+| `progress_percent` | ~42 |
+| `watch_time_seconds` | ~1112 |
+| `last_quiz_score` | 68 |
+| `last_active_at` | now |
+
+---
+
+## Neo4j
+
+### Nodes
+
+```text
+(:Learner {learner_id})
+(:Video {content_id})
+(:Article {content_id})
+(:Quiz {content_id})
+(:Concept {concept_id})
+(:Topic {topic_id})
+```
+
+### Relationships
+
+```mermaid
+flowchart LR
+  Learner -->|COMPLETED| Video
+  Learner -->|STRUGGLES_WITH| Concept
+  Learner -->|MASTERED| Concept
+  Learner -->|INTERESTED_IN| Topic
+  Concept -->|PREREQUISITE_OF| Concept2[Concept]
+  Concept -->|RELATED_TO| Concept3[Concept]
+  Concept -->|TAUGHT_BY| Video
+```
+
+| Relationship | Typical writer | Meaning |
+|--------------|----------------|---------|
+| `COMPLETED` | Flink on `VIDEO_COMPLETED` / article / challenge | Finished content |
+| `STRUGGLES_WITH` | Flink on flags, hints, low scores, seeks | Friction signal |
+| `MASTERED` | Flink when mastery criteria met | Confidence |
+| `PREREQUISITE_OF` | Content curation / Content AI later | Curriculum graph |
+| `RELATED_TO` | Curation | Soft links |
+| `TAUGHT_BY` | Curation | Concept ← Video |
+| `INTERESTED_IN` | Flink / personalization | Affinity |
+
+Priya after the session (illustrative):
+
+```text
+(learner-123)-[:COMPLETED]->(photosynthesis-101)
+(learner-123)-[:STRUGGLES_WITH]->(light-dependent-reactions)
+(light-dependent-reactions)-[:PREREQUISITE_OF]->(...wait: chlorophyll is prerequisite OF light-dependent)
+(chlorophyll)-[:PREREQUISITE_OF]->(light-dependent-reactions)
+(light-dependent-reactions)-[:TAUGHT_BY]->(photosynthesis-101)
+```
+
+---
+
+## RAG corpus
+
+| | |
+|--|--|
+| **Purpose** | Chunked lesson text / transcripts / explanations for retrieval |
+| **In** | Content ingestion (later version) |
+| **Out** | Top-k chunks for copilot prompt |
+| **Not** | Source of enrollment or progress |
+
+---
+
+## Copilot read path (Priya’s question)
+
+```mermaid
+sequenceDiagram
+  participant Orch as Orchestrator
+  participant RAG as RAG
+  participant PG as Postgres
+  participant Neo as Neo4j
+  participant LLM as LLM
+
+  Orch->>RAG: search photosynthesis
+  RAG-->>Orch: lesson chunks
+  Orch->>PG: get learner_course_state learner-123
+  PG-->>Orch: quiz 68 percent last_active
+  Orch->>Neo: struggles and prerequisites
+  Neo-->>Orch: STRUGGLES_WITH light-dependent needs chlorophyll
+  Orch->>LLM: compose prompt
+  LLM-->>Orch: grounded answer
+```
+
+---
+
+## Ownership summary
+
+| Data | System of record | Projection |
+|------|------------------|------------|
+| What happened | Kafka events | — |
+| Enrollment / catalog | Postgres catalog | — |
+| Current progress scalars | — | Postgres learner state |
+| Learning relationships | Curated edges + Flink | Neo4j |
+| Lesson wording | Content files | RAG index |
+
+---
+
+## Next
+
+- Scale assumptions: [06 — Capacity](/docs/06-capacity)
+- Failure modes: [07 — Reliability](/docs/07-reliability)
+- ADRs: [decisions.md](/docs/decisions)

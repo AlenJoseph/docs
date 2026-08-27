@@ -1,0 +1,307 @@
+---
+title: "Event model"
+description: "Full learning-event catalog, envelope, partitioning, and Flink projections."
+sidebarTitle: "03 — Event model"
+---
+
+One topic. Many types. Flink fans out. This is the contract the rest of the system depends on.
+
+---
+
+## Purpose
+
+Capture **immutable facts** about learner behavior (and name pipeline effects) so we can order, replay, and derive state without treating UI progress as the source of truth.
+
+| | |
+|--|--|
+| **Topic** | `learning.events` |
+| **Partition key** | `learner_id` |
+| **Discriminator** | `event_type` |
+| **Why not one topic per type** | Fan-out is Flink’s job; per-type topics explode ops and break cross-type ordering for one learner |
+
+---
+
+## Envelope
+
+Every message shares the same outer shape:
+
+```json
+{
+  "event_id": "uuid",
+  "event_type": "VIDEO_PROGRESS",
+  "learner_id": "learner-123",
+  "content_id": "photosynthesis-101",
+  "course_id": "intro-biology",
+  "timestamp": "2026-08-27T10:05:00.000Z",
+  "payload": { }
+}
+```
+
+```mermaid
+flowchart LR
+  Client[Client_fact] --> API[API_validate]
+  API --> Env[Immutable_envelope]
+  Env --> Kafka[Kafka_learning_events]
+  Kafka --> Flink[Flink_keyBy_learner_id]
+  Flink --> Proj[Projections]
+```
+
+| Field | Role |
+|-------|------|
+| `event_id` | Idempotency key — processing twice must be a no-op for rewards/completions |
+| `event_type` | Catalog discriminator |
+| `learner_id` | Partition key + Flink key |
+| `content_id` | Video / quiz / article / challenge id (nullable for pure session events) |
+| `course_id` | Course context when known |
+| `timestamp` | **Event time** (when it happened), not when Kafka received it |
+| `payload` | Type-specific fields |
+
+Schemas: [`events/schemas/`](https://github.com/AlenJoseph/docs/tree/main/events/schemas).
+
+---
+
+## Event families
+
+```mermaid
+flowchart TB
+  Catalog[learning_events]
+  Catalog --> CourseSession[Course_Session]
+  Catalog --> Video[Video]
+  Catalog --> Reading[Reading]
+  Catalog --> Quiz[Quiz]
+  Catalog --> Challenge[Challenge]
+  Catalog --> Struggle[Struggle_Help]
+  Catalog --> Pipeline[Pipeline_facts_sink_effects]
+```
+
+### Client facts vs pipeline facts
+
+| Kind | Who produces | V1 treatment |
+|------|--------------|--------------|
+| **Client fact** | Web → API → Kafka | Required on the topic |
+| **Pipeline fact** | Flink conclusions | Named for clarity; usually **sink effects** (Postgres/Neo4j), not a second topic yet |
+
+---
+
+## Catalog — client facts
+
+For each type: **when it fires**, **required payload**, **In**, **Out (what Flink may conclude)**, **if omitted**.
+
+### Course / session
+
+| `event_type` | When | Payload highlights | In | Out | If omitted |
+|--------------|------|--------------------|----|-----|------------|
+| `COURSE_ENROLLED` | Learner joins course | `course_id` | API after enroll command | Enrollment acknowledged in state | No course-scoped progress |
+| `COURSE_STARTED` | First meaningful activity in course | `course_id` | Client or derived once | Marks course active | Weaker funnel metrics |
+| `COURSE_COMPLETED` | All required items done | `course_id` | Prefer **Flink-derived**; client may confirm | Completion + possible reward | Ambiguous “done” |
+| `SESSION_STARTED` | App session open | `session_id` | Client | Streak / DAU | Lose session boundaries |
+| `SESSION_ENDED` | App session close | `session_id`, `duration_seconds` | Client | Session length | Streak noise |
+
+**Decision for POC:** `COURSE_COMPLETED` is **Flink-derived** (required items complete). Client may send a confirmation later; Flink remains authority.
+
+### Video
+
+| `event_type` | When | Payload highlights | In | Out | If omitted |
+|--------------|------|--------------------|----|-----|------------|
+| `VIDEO_STARTED` | Play | `content_id`, `position_seconds` | Client | Session on content | No start marker |
+| `VIDEO_PROGRESS` | Heartbeat | `position_seconds` | Client | Watch time / max position | Sparse progress |
+| `VIDEO_PAUSED` | Pause | `position_seconds` | Client | Struggle / engagement signal | Miss friction |
+| `VIDEO_RESUMED` | Resume | `position_seconds` | Client | Continue watch | — |
+| `VIDEO_SEEKED` | Seek | `from_seconds`, `to_seconds` | Client | Skip / struggle signal | Miss skip patterns |
+| `VIDEO_COMPLETED` | Finish | `content_id`, `duration_seconds` | Client | COMPLETED edge; progress; reward candidate | No completion |
+| `VIDEO_REWATCHED` | Restart after complete | `content_id`, `attempt` | Client | Rewatch signal | Miss mastery vs struggle |
+
+### Reading
+
+| `event_type` | When | Payload | In | Out | If omitted |
+|--------------|------|---------|----|-----|------------|
+| `ARTICLE_OPENED` | Open | `content_id` | Client | Activity | — |
+| `ARTICLE_PROGRESS` | Scroll/depth | `percent_complete` | Client | Progress | — |
+| `ARTICLE_COMPLETED` | Finish | `content_id` | Client | COMPLETED; progress | — |
+
+### Quiz
+
+| `event_type` | When | Payload | In | Out | If omitted |
+|--------------|------|---------|----|-----|------------|
+| `QUIZ_STARTED` | Open quiz | `content_id`, `attempt` | Client | Attempt start | — |
+| `QUIZ_ANSWERED` | Submit one question | `question_id`, `chosen`, `correct`, `elapsed_ms` | Client | Per-concept signals | Coarse scores only |
+| `QUIZ_HINT_REQUESTED` | Hint | `question_id` | Client | STRUGGLES_WITH signal | Miss hints |
+| `QUIZ_COMPLETED` | Finish attempt | `score_percent`, `attempt` | Client | Score in state; rewards | No score |
+| `QUIZ_RETRY` | Start new attempt | `attempt` | Client | Retry count / struggle | — |
+
+### Challenge
+
+| `event_type` | When | Payload | In | Out | If omitted |
+|--------------|------|---------|----|-----|------------|
+| `CHALLENGE_STARTED` | Start | `content_id` | Client | Activity | — |
+| `CHALLENGE_COMPLETED` | Finish | `score` / `passed` | Client | Progress; reward | — |
+
+### Struggle / help
+
+| `event_type` | When | Payload | In | Out | If omitted |
+|--------------|------|---------|----|-----|------------|
+| `CONCEPT_FLAGGED_CONFUSING` | Learner flags concept | `concept_id` | Client | Neo4j `STRUGGLES_WITH` | Rely only on inferred struggle |
+| `COPILOT_QUESTION_ASKED` | Asks copilot | `question_text`, `concept_id?` | Client | Activity; retrieval trigger | No help audit |
+| `COPILOT_FEEDBACK` | Thumbs on answer | `helpful` bool, `message_id` | Client | Eval signal | Blind copilot quality |
+
+---
+
+## Catalog — pipeline facts (sink effects in V1)
+
+Named so readers see Flink **outputs**. Not required as Kafka messages in V1.
+
+| Name | Meaning | Typical sink |
+|------|---------|--------------|
+| `PROGRESS_UPDATED` | course_progress, watch_time, … | Postgres upsert |
+| `REWARD_EARNED` | XP/badge; idempotent on reward key | Postgres |
+| `STREAK_ACHIEVED` | Streak milestone | Postgres |
+| `CONCEPT_MASTERED` | Mastery edge | Neo4j |
+| `CONCEPT_STRUGGLE_DETECTED` | Inferred struggle edge | Neo4j |
+
+---
+
+## How Flink uses the catalog
+
+```mermaid
+flowchart TB
+  subgraph inputs [Client_facts]
+    V[Video_Article_Quiz_Challenge]
+    S[Seek_Pause_Hint_Retry_Flag_LowScore]
+    C[Completions]
+    Q[Copilot_question]
+  end
+
+  subgraph outs [Projections]
+    PG[Postgres_progress_scores]
+    NeoS[Neo4j_STRUGGLES_WITH]
+    NeoC[Neo4j_COMPLETED_MASTERED]
+    Rew[Rewards_idempotent]
+  end
+
+  V --> PG
+  S --> NeoS
+  C --> NeoC
+  C --> Rew
+  Q --> Act[Stored_activity]
+```
+
+Still **not** 50 product-analytics events. If it does not change learner state, graph, rewards, or copilot context, it is out of this catalog.
+
+---
+
+## Priya lifecycle (ordered types)
+
+```mermaid
+stateDiagram-v2
+  [*] --> SessionOpen: SESSION_STARTED
+  SessionOpen --> Watching: VIDEO_STARTED
+  Watching --> Watching: VIDEO_PROGRESS
+  Watching --> Paused: VIDEO_PAUSED
+  Paused --> Watching: VIDEO_RESUMED
+  Watching --> VideoDone: VIDEO_COMPLETED
+  VideoDone --> Quizzing: QUIZ_STARTED
+  Quizzing --> Quizzing: QUIZ_HINT_REQUESTED
+  Quizzing --> Quizzing: QUIZ_ANSWERED
+  Quizzing --> QuizDone: QUIZ_COMPLETED
+  QuizDone --> Flagged: CONCEPT_FLAGGED_CONFUSING
+  Flagged --> Asking: COPILOT_QUESTION_ASKED
+  Asking --> [*]
+```
+
+---
+
+## Partitioning: order vs hot partitions
+
+### Why `learner_id`
+
+```mermaid
+flowchart LR
+  subgraph good [Partition_by_learner_id]
+    L1[learner_123_events_in_order]
+  end
+
+  subgraph bad [Random_partition]
+    E1[VIDEO_STARTED]
+    E2[VIDEO_COMPLETED]
+    E3[VIDEO_PROGRESS]
+    E2 -.->|may land ahead| E3
+  end
+```
+
+Cross-type ordering for one learner matters: `VIDEO_STARTED` before `VIDEO_COMPLETED` before quiz. Random partitions break that.
+
+### Hot partitions (interview challenge)
+
+`VIDEO_PROGRESS` heartbeats dominate volume. One hyper-active learner can skew a partition.
+
+```mermaid
+flowchart TB
+  Hot[Hot_learner_heartbeats] --> P0[Partition_0_overloaded]
+  Others[Other_learners] --> P1[Partition_1]
+  Others --> P2[Partition_2]
+```
+
+**Talk track:** synthetic key (`learner_id + bucket`) trades away strict order; pre-aggregate heartbeats on the client; separate high-volume paths; alert on per-task skew. See [ADR-001](/docs/decisions).
+
+---
+
+## Canonical examples
+
+### `VIDEO_PROGRESS`
+
+```json
+{
+  "event_id": "a1b2c3d4-1111-4111-8111-111111111111",
+  "event_type": "VIDEO_PROGRESS",
+  "learner_id": "learner-123",
+  "content_id": "photosynthesis-101",
+  "course_id": "intro-biology",
+  "timestamp": "2026-08-27T10:05:00.000Z",
+  "payload": {
+    "position_seconds": 342
+  }
+}
+```
+
+### `QUIZ_ANSWERED`
+
+```json
+{
+  "event_id": "a1b2c3d4-2222-4222-8222-222222222222",
+  "event_type": "QUIZ_ANSWERED",
+  "learner_id": "learner-123",
+  "content_id": "light-dependent-reactions-q1",
+  "course_id": "intro-biology",
+  "timestamp": "2026-08-27T10:12:00.000Z",
+  "payload": {
+    "question_id": "q-chlorophyll-1",
+    "chosen": "B",
+    "correct": false,
+    "elapsed_ms": 14000,
+    "concept_id": "chlorophyll"
+  }
+}
+```
+
+### `CONCEPT_FLAGGED_CONFUSING`
+
+```json
+{
+  "event_id": "a1b2c3d4-3333-4333-8333-333333333333",
+  "event_type": "CONCEPT_FLAGGED_CONFUSING",
+  "learner_id": "learner-123",
+  "content_id": "photosynthesis-101",
+  "course_id": "intro-biology",
+  "timestamp": "2026-08-27T10:15:00.000Z",
+  "payload": {
+    "concept_id": "light-dependent-reactions"
+  }
+}
+```
+
+---
+
+## Next
+
+- Runtime boxes: [04 — Architecture](/docs/04-architecture)
+- How events land in stores: [05 — Data model](/docs/05-data-model)

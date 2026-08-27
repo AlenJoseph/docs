@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://itza.poc/schemas/reading.json",
+  "title": "ReadingPayloads",
+  "description": "Payload shapes for article / reading client facts",
+  "oneOf": [
+    {
+      "title": "ARTICLE_OPENED",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": { "type": "string" }
+      }
+    },
+    {
+      "title": "ARTICLE_PROGRESS",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["percent_complete"],
+      "properties": {
+        "percent_complete": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        }
+      }
+    },
+    {
+      "title": "ARTICLE_COMPLETED",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "read_seconds": { "type": "integer", "minimum": 0 }
+      }
+    }
+  ]
+}

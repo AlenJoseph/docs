@@ -1,0 +1,135 @@
+---
+title: "Reliability"
+description: "Flink death, Postgres outage, duplicates, and late events."
+sidebarTitle: "07 — Reliability"
+---
+
+Interview drills: deliberately break the POC and show where data sits. Each scenario: **in (what failed) → out (what the learner still sees) → why the design survives**.
+
+---
+
+## Scenario 1 — Flink dies
+
+```mermaid
+flowchart TB
+  Web[Web_still_publishes]
+  Web --> API
+  API --> Kafka
+  Kafka[(Events_retained)]
+  FlinkX[Flink_down]
+  Kafka -.->|cannot_consume| FlinkX
+  CP[(Checkpoint_in_durable_store)]
+  FlinkUp[Flink_restarts]
+  CP --> FlinkUp
+  Kafka -->|replay_from_offsets| FlinkUp
+  FlinkUp --> PG[Postgres_state_caught_up]
+```
+
+| | |
+|--|--|
+| **In** | JobManager/TaskManager crash; processing stops |
+| **Out** | Priya can still play video (API → Kafka). Progress UI may lag until catch-up |
+| **Why survives** | Kafka retains events; Flink restores checkpointed state + consumer offsets; projections rebuild. **No learner progress should disappear** from the log |
+
+Talk track: checkpoint interval vs recovery time; exactly-once vs at-least-once + idempotent sinks ([ADR-005](/docs/decisions)).
+
+---
+
+## Scenario 2 — PostgreSQL learner-state temporarily unavailable
+
+```mermaid
+flowchart TB
+  Kafka[(Kafka_buffer)]
+  Flink[Flink]
+  Kafka --> Flink
+  Flink -->|sink_fails| PGDown[Postgres_down]
+  Flink -->|backpressure_retry| Kafka
+  PGUp[Postgres_back]
+  Flink -->|resume_idempotent_upserts| PGUp
+```
+
+| | |
+|--|--|
+| **In** | Learner-state DB down or timing out |
+| **Out** | Events remain in Kafka; Flink should **not** silently drop. UI may show stale progress |
+| **Why survives** | Retention + retry + backpressure + idempotent upserts. Catalog Postgres may still serve enrollment if separate |
+
+Talk track: sink semantics, poison messages vs transient errors, alerting on sink failure rate.
+
+---
+
+## Scenario 3 — Duplicate completion / reward events
+
+```mermaid
+sequenceDiagram
+  participant K as Kafka
+  participant F as Flink
+  participant PG as Postgres
+
+  K->>F: VIDEO_COMPLETED event_id=X
+  F->>PG: insert processed_events X + reward
+  K->>F: VIDEO_COMPLETED event_id=X again
+  F->>PG: see X already processed
+  Note over F,PG: No second reward
+```
+
+Same for `QUIZ_COMPLETED` and named `REWARD_EARNED` effects.
+
+| | |
+|--|--|
+| **In** | Redelivery or client double-submit with same `event_id` (or same reward key) |
+| **Out** | Priya still has **one** completion / one XP grant |
+| **Why survives** | `processed_events(event_id)` and `learner_rewards(reward_key)` ([ADR-005](/docs/decisions), [05 — Data model](/docs/05-data-model)) |
+
+If the client generates a **new** `event_id` for a duplicate click, product rules must define natural keys (e.g. one completion reward per learner+content).
+
+---
+
+## Scenario 4 — Late events (processing order ≠ event time)
+
+```mermaid
+sequenceDiagram
+  participant K as Kafka
+  participant F as Flink
+
+  Note over K,F: Wall clock order of arrival
+  K->>F: 10:01 VIDEO_STARTED
+  K->>F: 10:05 VIDEO_COMPLETED
+  K->>F: 10:03 VIDEO_PROGRESS late
+  Note over F: Event-time timeline still 10:01 then 10:03 then 10:05
+  F->>F: Watermark advances with lateness policy
+```
+
+| | |
+|--|--|
+| **In** | Network delay / batching; progress arrives after completed |
+| **Out** | Correct watch-time / window results per event-time policy; not “last write wins by arrival” |
+| **Why survives** | Event time + watermarks ([ADR-007](/docs/decisions)); define allowed lateness and side-output for very late data |
+
+Talk track: idle partitions stalling watermarks → `withIdleness`.
+
+---
+
+## Scenario map (where truth lives)
+
+```mermaid
+flowchart LR
+  Facts[Immutable_facts_in_Kafka]
+  State[Derived_state_in_Postgres]
+  Graph[Relationships_in_Neo4j]
+  Facts -->|Flink_projections| State
+  Facts -->|Flink_projections| Graph
+```
+
+If projections are wrong, **rebuild from facts** (within retention). If facts were never published, nothing can save you — that is why the API→Kafka hop is non-negotiable.
+
+---
+
+## Checklist for the interview whiteboard
+
+1. Flink down → Kafka + checkpoint  
+2. Postgres down → no silent drop; retry/backpressure  
+3. Duplicates → idempotent keys  
+4. Late data → event time, not processing time  
+
+Then connect to capacity ([06](/docs/06-capacity)): lag during recovery is expected; alert when lag does not drain.

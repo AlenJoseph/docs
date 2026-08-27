@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://itza.poc/schemas/quiz.json",
+  "title": "QuizPayloads",
+  "description": "Payload shapes for quiz client facts",
+  "oneOf": [
+    {
+      "title": "QUIZ_STARTED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attempt"],
+      "properties": {
+        "attempt": { "type": "integer", "minimum": 1 }
+      }
+    },
+    {
+      "title": "QUIZ_ANSWERED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["question_id", "chosen", "correct"],
+      "properties": {
+        "question_id": { "type": "string" },
+        "chosen": { "type": "string" },
+        "correct": { "type": "boolean" },
+        "elapsed_ms": { "type": "integer", "minimum": 0 },
+        "concept_id": { "type": "string" }
+      }
+    },
+    {
+      "title": "QUIZ_HINT_REQUESTED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["question_id"],
+      "properties": {
+        "question_id": { "type": "string" },
+        "concept_id": { "type": "string" }
+      }
+    },
+    {
+      "title": "QUIZ_COMPLETED",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["score_percent", "attempt"],
+      "properties": {
+        "score_percent": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "attempt": { "type": "integer", "minimum": 1 },
+        "passed": { "type": "boolean" }
+      }
+    },
+    {
+      "title": "QUIZ_RETRY",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attempt"],
+      "properties": {
+        "attempt": { "type": "integer", "minimum": 2 }
+      }
+    }
+  ]
+}

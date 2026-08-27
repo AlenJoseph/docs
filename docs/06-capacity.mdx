@@ -1,0 +1,111 @@
+---
+title: "Capacity"
+description: "Illustrative scale math from DAU to a 10K events/sec design point."
+sidebarTitle: "06 — Capacity"
+---
+
+**Illustrative assumptions for interview math — not claims about ITZA production traffic.**
+
+The point is to show how a system designer turns product assumptions into Kafka partitions, Flink parallelism, and Postgres write pressure.
+
+---
+
+## Assumption chain
+
+```mermaid
+flowchart TB
+  Reg[1M_registered_learners]
+  DAU[100K_DAU]
+  Sess[5_sessions_per_user_per_day]
+  DaySess[500K_sessions_per_day]
+  Evt[100_events_per_session]
+  DayEvt[50M_events_per_day]
+  Avg[about_579_events_per_sec_avg]
+  Peak[10x_peak_about_5800_per_sec]
+  Design[Design_point_10K_events_per_sec]
+
+  Reg --> DAU
+  DAU --> Sess
+  Sess --> DaySess
+  DaySess --> Evt
+  Evt --> DayEvt
+  DayEvt --> Avg
+  Avg --> Peak
+  Peak --> Design
+```
+
+### Math
+
+| Step | Calculation | Result |
+|------|-------------|--------|
+| Registered | assumption | 1,000,000 |
+| DAU | assumption | 100,000 |
+| Sessions/day | 100K × 5 | 500,000 |
+| Events/day | 500K × 100 | 50,000,000 |
+| Average rate | 50M / 86,400 | ≈ **579 events/sec** |
+| Peak (10×) | 579 × 10 | ≈ **5,800 events/sec** |
+| **Design point** | headroom | **≈ 10,000 events/sec** |
+
+Why 100 events/session? Heartbeats (`VIDEO_PROGRESS`), seeks, quiz answers, session boundaries — the **catalog is chatty by design**. Progress heartbeats dominate.
+
+---
+
+## Why average is a lie
+
+```mermaid
+flowchart LR
+  Calm[Quiet_hours_low_rate]
+  Spike[Class_start_thundering_herd]
+  Calm -->|"average hides this"| Spike
+```
+
+Schools starting the same lesson create correlated spikes. Designing only for 579/sec under-provisions partitions and sinks. **Design for peak + headroom.**
+
+---
+
+## What 10K events/sec does to the stack
+
+| Layer | Implication at ~10K/sec |
+|-------|-------------------------|
+| **Kafka** | Enough partitions for parallelism and headroom (e.g. tens–low hundreds depending on consumer parallelism); retention sized for replay window; watch per-partition bytes |
+| **Flink** | Source parallelism ≤ partition count; keyed state by `learner_id`; checkpoint interval vs recovery time trade-off; RocksDB sizing for hot keys |
+| **Postgres writes** | Upserts must be batched/idempotent; connection pools; avoid writing every heartbeat as a full row rewrite without aggregation |
+| **Backpressure** | Slow sink → Flink backpressure → consumer lag climbs; need lag alerts (V4) |
+| **Hot partitions** | One learner’s heartbeats still skew; capacity planning ≠ balanced load automatically |
+
+```mermaid
+flowchart TB
+  In[10K_events_per_sec]
+  In --> KafkaCap[Kafka_partitions_and_retention]
+  In --> FlinkCap[Flink_parallelism_and_state]
+  In --> PGCap[Postgres_upsert_rate]
+  PGCap -->|too_slow| BP[Backpressure]
+  BP --> Lag[Consumer_lag]
+```
+
+### Heartbeat note
+
+If clients emit `VIDEO_PROGRESS` every 5s, watch time cost scales with concurrent viewers. Mitigation options (talk track): client coalesce, server sample, Flink aggregate before sink.
+
+---
+
+## Cost / capacity talking points (not a spreadsheet)
+
+- Kafka disk ≈ ingress × retention × replication factor  
+- Flink cost ≈ TaskManagers × memory for RocksDB block cache  
+- Postgres cost ≈ write IOPS on `learner_course_state` + `processed_events` growth  
+- AI cost (V3+) ≈ QPS × tokens — separate from the 10K event path unless every event triggers LLM (it must not)
+
+---
+
+## Tie-back to ADRs
+
+- Partition key ([ADR-001](/docs/decisions)): order vs skew under peak  
+- Idempotent sinks ([ADR-005](/docs/decisions)): peak retries must not multiply rewards  
+- Observability (V4): lag and sink latency are how you *see* 10K/sec health  
+
+---
+
+## Next
+
+- Break it on purpose: [07 — Reliability](/docs/07-reliability)
