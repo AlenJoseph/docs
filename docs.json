@@ -38,6 +38,23 @@
           "docs/07-reliability",
           "docs/decisions"
         ]
+      },
+      {
+        "group": "Interview mocks",
+        "icon": "comments",
+        "pages": [
+          "mocks/index",
+          "mocks/01-progress-pipeline",
+          "mocks/02-kafka",
+          "mocks/03-flink-job",
+          "mocks/04-two-stores",
+          "mocks/05-copilot",
+          "mocks/06-failures",
+          "mocks/07-duplicates-late",
+          "mocks/08-capacity",
+          "mocks/09-observability",
+          "mocks/10-run-it"
+        ]
       }
     ]
   },

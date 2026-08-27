@@ -1,0 +1,88 @@
+---
+title: "Mock 10 — How would you actually run this?"
+description: "Docker, Kubernetes, Terraform. What you refuse to build in week one. Mixed."
+sidebarTitle: "10. Run it"
+---
+
+**Voice:** Mixed. Honesty scores higher than a wall of YAML.
+
+**Time:** 15–20 minutes.
+
+---
+
+## Prompt
+
+> “How would you actually run this? Docker, then Kubernetes, then Terraform. What do you **not** build in week one?”
+
+---
+
+## Ask this first
+
+1. Is this a **demo laptop** or a team platform? *(Week one = laptop or one compose file.)*
+2. Who clicks deploy? *(You, then CI later.)*
+
+---
+
+## Say this out loud
+
+**Week one:** one `docker compose`: Kafka, Flink, Postgres, maybe Neo4j. API + one Flink job. **Prove Priya’s path.** No multi-AZ. No service mesh.
+
+**When the slice works:** Kubernetes so the job restarts itself. One namespace. Keep it boring.
+
+**Terraform:** after you know the boxes — VPC, Kafka (or MSK), RDS, IAM. Don’t write Terraform for services you haven’t run once.
+
+**Not week one:** fancy GitOps, 50 dashboards, LangGraph, content-generation AI, multi-region.
+
+---
+
+## Draw this
+
+```mermaid
+flowchart LR
+  V1[V1_compose_slice]
+  V2[V2_Neo4j]
+  V3[V3_copilot]
+  V4[V4_dashboards]
+  V5[V5_K8s_Terraform]
+  V1 --> V2 --> V3 --> V4 --> V5
+```
+
+| When | Run |
+|------|-----|
+| V1 | Compose: API, Kafka, Flink, Postgres |
+| V5 | Same apps, K8s Deployments + Terraform for cloud boxes |
+
+K8s **does not replace** Kafka’s log or Flink checkpoints. It only **restarts processes**.
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="Show me your Terraform">
+    “I can sketch modules: network, Kafka, RDS, Flink on K8s. I would not PR 3,000 lines before V1 works.” That’s senior, not lazy.
+  </Accordion>
+  <Accordion title="Why K8s not ECS/Cloud Run?">
+    Flink wants stable disks/checkpoints and ops you understand. You can run Flink on K8s or a vendor. Pick one and name the **checkpoint store** (S3).
+  </Accordion>
+  <Accordion title="GitOps?">
+    After the job has been restarted by hand without drama. Not as the first slide.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+| 40 Terraform files, no running Flink | “Compose first. K8s when we need restarts. TF when we need a cloud account.” |
+| “Kubernetes gives exactly-once” | “K8s restarts pods. **Kafka + checkpoints** give recovery.” |
+
+**Read next:** [Architecture version ladder](/docs/04-architecture)
+
+---
+
+## After all ten
+
+If you can tell Priya’s story, draw Kafka → Flink → two stores, and survive mocks 6–9, you are in the shape this role wants. Then do them **out loud** once more with a timer.

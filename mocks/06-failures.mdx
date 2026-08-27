@@ -1,0 +1,89 @@
+---
+title: "Mock 6 — Flink dies, then Postgres dies"
+description: "What Priya sees. What we did not lose. Staff engineer."
+sidebarTitle: "6. Failures"
+---
+
+**Voice:** Staff. They want a calm incident story, not “Kubernetes will fix it.”
+
+**Time:** 15–20 minutes.
+
+---
+
+## Prompt
+
+> “Flink has been dead for 8 minutes. Then the learner-state Postgres returns 503. What does Priya see, and what did we **not** lose?”
+
+---
+
+## Ask this first
+
+1. Is the **API** still up? *(Assume yes — she can still play.)*
+2. Is **Kafka** still up? *(Assume yes — that’s the point.)*
+3. Catalog Postgres vs **state** Postgres — same box or two? *(You can split; say state is the one that’s 503.)*
+
+---
+
+## Say this out loud
+
+**Part A — Flink dead**
+
+- Player → API → Kafka **still works**. New events pile up in Kafka.
+- UI progress **freezes** on old Postgres numbers (or shows stale).
+- We did **not** lose the 8 minutes of watching. It is in Kafka.
+- Flink comes back, loads **checkpoint** (last saved calculator memory + Kafka offset), plays catch-up.
+
+**Part B — Postgres state 503**
+
+- Flink must **not** throw events away. It retries / backs up (backpressure). Kafka keeps them.
+- UI: stale or error on the progress widget. Playing can still work if catalog is up.
+
+**Never say:** “We lose those events.” That’s the fail.
+
+---
+
+## Draw this
+
+```mermaid
+flowchart TB
+  subgraph still_ok [Still_ok]
+    Player --> API
+    API --> Kafka
+  end
+  subgraph broken [Broken]
+    FlinkX[Flink_down]
+    PGX[Postgres_state_503]
+  end
+  Kafka -.->|waiting| FlinkX
+  FlinkX -.->|cannot_write| PGX
+  Kafka --> FlinkUp[Flink_restart]
+  CP[Checkpoint] --> FlinkUp
+  FlinkUp --> PGUp[Postgres_back]
+```
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="Kafka retention is 24 hours and we were down 2 days">
+    Then we **can** lose facts. Say retention must be longer than worst recovery + debugging. That’s a product/ops choice.
+  </Accordion>
+  <Accordion title="Exactly-once?">
+    For this POC: **at-least-once + don’t double-count in Postgres** (`event_id`). Full exactly-once is a longer story (transactions). Don’t fake it.
+  </Accordion>
+  <Accordion title="Should the API write progress as a backup?">
+    That’s two writers. You’ll get forks. Better a **read-your-writes cache** later — not dual-write in the incident.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+| “Everything is down” | Splits **ingest** (Kafka) vs **projection** (Flink/Postgres) |
+| “We lose data” | “UI stale; **log** still has the truth” |
+
+**Read next:** [Reliability](/docs/07-reliability)

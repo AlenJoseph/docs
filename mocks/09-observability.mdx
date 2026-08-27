@@ -1,0 +1,94 @@
+---
+title: "Mock 9 — A dashboard that proves the pipeline"
+description: "What you show in the interview. What you alert on. Head of Engineering."
+sidebarTitle: "9. Observability"
+---
+
+**Voice:** Head of Engineering. Terraform files with no graphs will annoy them.
+
+**Time:** 15–20 minutes.
+
+---
+
+## Prompt
+
+> “I want a dashboard that proves this pipeline is healthy — the kind you’d open in an interview. What is on it, and what pages you?”
+
+---
+
+## Ask this first
+
+1. Audience: **you** debugging, or **exec** “is learning down”? *(Have both: one ops board, one simple red/green.)*
+2. Do we have tracing yet? *(POC: metrics first, traces on the API and copilot.)*
+
+---
+
+## Say this out loud
+
+If you cannot **see** lag, checkpoints, and errors, you don’t have a streaming system — you have hope.
+
+**Four rows on the board:**
+
+1. **Kafka** — are we falling behind?
+2. **Flink** — is the job alive and keeping up?
+3. **Postgres** — can we write/read state?
+4. **API / copilot** — user pain and AI cost
+
+Alert on **user-facing or catch-up risk**, not on every CPU blip.
+
+---
+
+## Draw this
+
+```mermaid
+flowchart LR
+  subgraph board [Dashboard]
+    K[Kafka_lag]
+    F[Flink_checkpoints]
+    P[Postgres]
+    A[API_and_AI]
+  end
+  Kafka --> K
+  Flink --> F
+  PG[Postgres] --> P
+  API --> A
+```
+
+**Put these numbers (simple)**
+
+| Area | Show | Page me when |
+|------|------|----------------|
+| Kafka | Consumer **lag** (how far behind), messages/sec | Lag high and **not draining** |
+| Flink | Records/sec, **checkpoint fail/time**, backpressure, restarts | Checkpoints failing; job restart loop |
+| Postgres | Connections, slow queries, sink errors | Sink errors or lock pileup |
+| API | RPS, p95/p99, 5xx | 5xx or p99 blow-up |
+| AI | Requests, latency, **tokens/cost**, errors | Cost spike or error rate |
+
+**Skew:** one Flink task 10× busier (hot partition). Average lag looks fine. Show **per-task** or p99 vs median.
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="That’s too many graphs">
+    Interview board: **lag, last checkpoint, API p99, copilot errors**. Four panels. The rest is drill-down.
+  </Accordion>
+  <Accordion title="Logs instead?">
+    Logs tell you **why** after you know **what**. Metrics first for streaming.
+  </Accordion>
+  <Accordion title="OpenTelemetry everywhere on day 1">
+    Trace the API and copilot first. Flink has its own metrics. Don’t boil the ocean in V1.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+| “We’ll add Datadog” | Names **lag** and **checkpoint failure** |
+| Alerts on CPU | Alerts on **lag not catching up** |
+
+**Read next:** [Architecture — versions](/docs/04-architecture) (observability is V4)

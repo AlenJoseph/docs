@@ -1,0 +1,89 @@
+---
+title: "Mock 4 — Postgres and Neo4j"
+description: "Two databases on purpose. Not two sources of truth. Head of Engineering."
+sidebarTitle: "4. Two stores"
+---
+
+**Voice:** Head of Engineering. They hate “we used Neo4j because it’s cool.”
+
+**Time:** 15–20 minutes.
+
+---
+
+## Prompt
+
+> “We have PostgreSQL **and** Neo4j. Convince me that’s not two sources of truth fighting each other.”
+
+---
+
+## Ask this first
+
+1. What question does each store answer in **one sentence**?
+2. Who is allowed to **write** learner progress? *(Only Flink, for derived state.)*
+3. What is the real source of “what happened”? *(Kafka events.)*
+
+---
+
+## Say this out loud
+
+We do **not** store the same fact in two places as authority.
+
+- **Kafka** = what happened (the log).
+- **Postgres** = **numbers for now**: 42%, 68% quiz, streak, last active. Good at rows and `SELECT`.
+- **Neo4j** = **links**: Priya completed this video, struggles with this concept, chlorophyll is required **before** light-dependent reactions. Good at “walk the graph.”
+
+If they disagree, rebuild from Kafka (within retention). Postgres and Neo4j are **projections**.
+
+**SQL is a bad shape** for “what must I learn before chlorophyll?”  
+**A graph is a bad shape** for “course_progress = 42.”
+
+---
+
+## Draw this
+
+```mermaid
+flowchart TB
+  Kafka[Kafka_facts]
+  Kafka --> Flink
+  Flink --> PG["Postgres: 42 percent, score 68"]
+  Flink --> Neo["Neo4j: COMPLETED, STRUGGLES_WITH"]
+  PG --> Copilot
+  Neo --> Copilot
+  RAG[Lesson_text] --> Copilot
+```
+
+**Who writes / who reads**
+
+| Store | Writes | Reads |
+|-------|--------|--------|
+| Catalog Postgres | API (enroll, courses) | App |
+| Learner-state Postgres | **Flink only** | App + copilot |
+| Neo4j | Flink + people who curate “chlorophyll → next concept” | Copilot |
+| Kafka | API | Flink |
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="Why not put progress in Neo4j too?">
+    You can. It’s awkward. Percents, scores, “update this one row a thousand times a day” is Postgres work.
+  </Accordion>
+  <Accordion title="Why not put prerequisites in SQL?">
+    You can, with join tables. After three hops (“A before B before C”) the query gets ugly. Graph is the honest tool.
+  </Accordion>
+  <Accordion title="They drift apart">
+    Same Flink job writes both. Idempotent keys. If drift happens, replay. Don’t have the API write one and Flink write the other.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+| “Graph DB for everything” | “Graph for **relationships**, SQL for **current numbers**” |
+| Two writers to progress | “Only Flink writes derived state” |
+
+**Read next:** [Data model](/docs/05-data-model) · [ADR-002](/docs/decisions) · [ADR-003](/docs/decisions)

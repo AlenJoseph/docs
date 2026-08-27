@@ -1,0 +1,49 @@
+---
+title: "How to use these mocks"
+description: "Ten 15–20 minute system design interviews. Practice out loud. Same learner (Priya) as the rest of the docs."
+sidebarTitle: "How to practice"
+---
+
+These are **practice interviews**, not extra architecture docs.
+
+Same story everywhere: **Priya** (`learner-123`) watches `photosynthesis-101` in `intro-biology`.
+
+<Tip>
+Read the **prompt**. Pause. Talk for 15 minutes as if the interviewer is in the room. Then read the model answer and the follow-ups.
+</Tip>
+
+## How each mock is built
+
+| Section | What to do |
+|---------|------------|
+| **Prompt** | What the interviewer says |
+| **Ask this first** | Questions *before* you draw. If you skip these, you look junior |
+| **Say this out loud** | A simple spoken answer you can memorize the shape of |
+| **Draw this** | The picture (mermaid) |
+| **They will push you** | Hostile follow-ups + short answers |
+| **Weak vs strong** | One table so you hear the difference |
+
+## The ten mocks
+
+| # | Title | Who is grilling you |
+|---|--------|---------------------|
+| 1 | [How do we know Priya’s progress?](/mocks/01-progress-pipeline) | Head of Engineering |
+| 2 | [Design Kafka for learning events](/mocks/02-kafka) | Staff engineer |
+| 3 | [The Flink job](/mocks/03-flink-job) | Staff engineer |
+| 4 | [Postgres and Neo4j](/mocks/04-two-stores) | Head of Engineering |
+| 5 | [The copilot](/mocks/05-copilot) | Head of Engineering |
+| 6 | [Flink dies, then Postgres dies](/mocks/06-failures) | Staff engineer |
+| 7 | [Duplicates and late events](/mocks/07-duplicates-late) | Staff engineer |
+| 8 | [Size it: 10K events/sec](/mocks/08-capacity) | Staff engineer |
+| 9 | [A dashboard that proves the pipeline](/mocks/09-observability) | Head of Engineering |
+| 10 | [How would you actually run this?](/mocks/10-run-it) | Mixed |
+
+## Simple rules (say them every time)
+
+1. **Clarify** before you draw (scale, what “correct” means, what can be late).
+2. **Happy path first** — boxes and arrows, one sentence each.
+3. **Then failure** — Flink down, duplicates, late data.
+4. **Then numbers** — even rough ones.
+5. **Then how you would know it’s healthy** — lag, checkpoints, errors.
+
+If you get stuck, point at [End to end](/docs/00-end-to-end) and tell the same Priya story.

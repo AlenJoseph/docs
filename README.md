@@ -17,6 +17,7 @@ Open [http://localhost:3000](http://localhost:3000).
 |------|---------|
 | `index.mdx` | System map and reading order |
 | `docs/*.mdx` | End-to-end walkthrough through ADRs |
+| `mocks/*.mdx` | 10 system design interview mocks |
 | `events/schemas/` | JSON Schema contracts for `learning.events` |
 | `docs.json` | Mintlify navigation and theme |
 

@@ -1,0 +1,93 @@
+---
+title: "Mock 5 — The copilot"
+description: "‘I don’t understand photosynthesis’ without ‘just RAG’. Head of Engineering."
+sidebarTitle: "5. Copilot"
+---
+
+**Voice:** Head of Engineering. They have heard “we hooked up GPT” a hundred times.
+
+**Time:** 15–20 minutes.
+
+---
+
+## Prompt
+
+> “Design the copilot for: *I don’t understand photosynthesis.* Do not say RAG and sit down.”
+
+---
+
+## Ask this first
+
+1. Must the answer use **this** learner’s quiz score? *(Yes — that’s the point.)*
+2. Latency OK if 2–4 seconds? *(Say yes unless they want under 200ms.)*
+3. What if RAG or Neo4j is down? *(Still answer from the pieces that work; say “I don’t know that bit.”)*
+
+---
+
+## Say this out loud
+
+The model should not guess Priya’s history. We **fetch three things**, then ask the LLM to speak.
+
+1. **RAG** — chunks of the photosynthesis lesson (what the content says).
+2. **Postgres** — she scored **68%**, weak on light-dependent reactions.
+3. **Neo4j** — she **struggles with** that concept; **chlorophyll** is a prerequisite.
+
+Then: short explanation + “rewatch this bit.”  
+**LangGraph** is optional glue later. It is **not** the architecture.
+
+---
+
+## Draw this
+
+```mermaid
+sequenceDiagram
+  actor Priya
+  participant API
+  participant Orch as Orchestrator
+  participant RAG
+  participant PG as Postgres
+  participant Neo as Neo4j
+  participant LLM
+
+  Priya->>API: I do not understand photosynthesis
+  API->>Orch: question plus learner_id
+  Orch->>RAG: search lesson text
+  Orch->>PG: progress and quiz 68 percent
+  Orch->>Neo: struggles and prerequisites
+  Orch->>LLM: all three contexts
+  LLM-->>Priya: grounded answer
+```
+
+**What she should hear (example):**
+
+> You finished the video. Quiz was 68%, especially chlorophyll. That’s required before light-dependent reactions. Here’s the lesson’s short version… want a 2-minute rewatch?
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="Isn’t that just a prompt template?">
+    The **system** is the three fetches with timeouts. The prompt is the last mile. Without fetches, GPT invents that she never took a quiz.
+  </Accordion>
+  <Accordion title="Why not one vector DB of everything including scores?">
+    Scores change every minute. Don’t embed “68%” as if it were a document. Keep numbers in Postgres.
+  </Accordion>
+  <Accordion title="Cost?">
+    Copilot is **per question**, not per `VIDEO_PROGRESS`. Never send heartbeats to the LLM.
+  </Accordion>
+  <Accordion title="Hallucinations">
+    Cite retrieved lesson text. If Neo4j has no edge, say so. Don’t invent prerequisites.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+| “GPT + Pinecone” | “Retrieve **content + this learner + graph**, then generate” |
+| LangGraph as the slide title | “Optional router **inside** the AI box” |
+
+**Read next:** [End to end — copilot](/docs/00-end-to-end) · [ADR-006](/docs/decisions)

@@ -1,0 +1,101 @@
+---
+title: "Mock 2 — Design Kafka for learning events"
+description: "Topics, keys, retention. What you refuse. Staff engineer."
+sidebarTitle: "2. Kafka"
+---
+
+**Voice:** Staff. They will say “what about hot partitions?”
+
+**Time:** 15–20 minutes.
+
+---
+
+## Prompt
+
+> “Design Kafka for learning activity. Topics, partition keys, retention. Tell me what you would **not** do.”
+
+---
+
+## Ask this first
+
+1. One stream of “what Priya did,” or many product analytics clicks too? *(Only learning facts.)*
+2. Must order be correct **for one learner** across video + quiz? *(Yes.)*
+3. How long to replay after a bug? *(Days — say 7 as a default, flag it as a choice.)*
+4. Peak rate? *(~10K/sec design point, illustrative.)*
+
+---
+
+## Say this out loud
+
+**Decision:** **One topic** `learning.events`. Field `event_type` says video vs quiz.  
+**Key:** `learner_id` so Priya’s events stay in order.  
+**Not:** one topic per event type — that breaks order and is painful to operate.  
+**Volume driver:** `VIDEO_PROGRESS` heartbeats. That can **hot-partition** one busy learner.  
+**Retention:** keep long enough to rebuild Flink state (example: 7 days).  
+**Trade-off:** order per learner vs even load.
+
+---
+
+## Draw this
+
+```mermaid
+flowchart TB
+  subgraph good [Do_this]
+    P[Priya_events] --> T[Topic_learning_events]
+    T --> Part["Partition hashed by learner_id"]
+    Part --> F[Flink]
+  end
+```
+
+**Refuse this:**
+
+```mermaid
+flowchart LR
+  subgraph bad [Do_not]
+    V[video_topic]
+    Q[quiz_topic]
+    V --> F1[Consumer_A]
+    Q --> F2[Consumer_B]
+  end
+```
+
+Quiz completed can arrive in a different consumer **before** video completed. Progress logic gets confused.
+
+---
+
+## Simple Kafka words
+
+| Word | Meaning |
+|------|---------|
+| **Topic** | A named log (ours: `learning.events`) |
+| **Partition** | A slice of the log. Order is **inside** a partition, not across them |
+| **Key** | Kafka hashes it to pick the partition |
+| **Retention** | How long Kafka keeps messages after they are read |
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="One learner is a whole school’s traffic">
+    That’s a **hot partition**. Options, in order of honesty: (1) client sends fewer heartbeats, (2) Flink aggregates before Postgres, (3) extra buckets in the key — **that breaks strict order**, so only if event-time can save you. Watch **skew** (one Flink task much busier than others).
+  </Accordion>
+  <Accordion title="Why not Kinesis / Pulsar / a queue?">
+    Kafka: replay, consumer groups, ordering per key. You can say you’d pick the org standard — then still defend **replay + key order**.
+  </Accordion>
+  <Accordion title="How many partitions?">
+    Enough for Flink parallelism and headroom at 10K/sec (tens to low hundreds — **say it’s a starting point**, not magic). You can add partitions later; shrinking is harder. Don’t invent “exactly 47.”
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+| “We’ll have lots of topics” | “One topic, type in the payload, order by learner” |
+| Ignores heartbeats | “Progress ticks are most of the bytes” |
+| “Kafka is fast” | “I partition by learner_id **because order matters**” |
+
+**Read next:** [Event model](/docs/03-event-model) · [ADR-001](/docs/decisions)

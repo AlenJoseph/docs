@@ -1,0 +1,87 @@
+---
+title: "Mock 3 — The Flink job"
+description: "What goes in, what stays in Flink state, what is written to Postgres. Staff engineer."
+sidebarTitle: "3. Flink job"
+---
+
+**Voice:** Staff. They want you to separate **Flink’s memory/disk state** from **Postgres**.
+
+**Time:** 15–20 minutes.
+
+---
+
+## Prompt
+
+> “Walk me through the Flink job that turns learning events into learner state. Inputs, keys, state, sinks.”
+
+---
+
+## Ask this first
+
+1. At-least-once or exactly-once to Postgres? *(POC: at-least-once **plus** idempotent writes — simpler to explain.)*
+2. Do we window (e.g. 5-second buckets) or update on every event? *(Heartbeats: maybe aggregate; completes: immediately.)*
+3. Event time or processing time? *(Event time — when Priya watched, not when Kafka delivered.)*
+
+---
+
+## Say this out loud
+
+Kafka is the **inbox**. Flink is the **calculator**. Postgres is the **report card**.
+
+- **Input:** `learning.events`, keyed by `learner_id` (same as Kafka).
+- **Inside Flink:** small running totals per learner (watch time, last position) in **keyed state** (often RocksDB on disk if it gets big).
+- **Output:** upsert one row per (learner, course) in Postgres. Graph edges later.
+- **Checkpoint:** snapshot of that Flink state + “how far we read Kafka.” If the job dies, restore and continue. **Facts are not lost** if Kafka still has them.
+
+---
+
+## Draw this
+
+```mermaid
+flowchart TB
+  K[Kafka] --> S[Source]
+  S --> Key[keyBy_learner_id]
+  Key --> Logic[Update_running_totals]
+  Logic --> Rocks[Flink_keyed_state]
+  Logic --> PG[Sink_Postgres_upsert]
+  Logic --> Neo[Sink_Neo4j_optional_V2]
+  CP[Checkpoint] -.-> Rocks
+  CP -.-> S
+```
+
+**RocksDB / Flink state vs Postgres — say this slowly:**
+
+| Place | Holds | If Flink restarts |
+|-------|--------|-------------------|
+| **Flink state** | Scratchpad to compute the next percent | Restored from **checkpoint** |
+| **Postgres** | What the app reads | Stays; Flink may rewrite the same row (idempotent) |
+
+Flink state is **not** the product database. It’s how the job thinks.
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="Why not compute progress in the API?">
+    API request is gone in 50ms. Late events, retries, windows need a **streaming** job.
+  </Accordion>
+  <Accordion title="Checkpoint every 10 seconds — too much? Too little?">
+    More often = more I/O, faster recovery. Less often = longer catch-up. Pick a number, say you’d **measure** recovery time.
+  </Accordion>
+  <Accordion title="Heap state vs RocksDB">
+    Heap = simple, dies if state is huge. RocksDB = large keyed state on disk. For “millions of learners,” lean RocksDB. For a tiny POC, heap is fine — **say the POC vs prod difference**.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+| “Flink stores the learners” | “Flink **computes**; Postgres **serves** the current percent” |
+| Skips checkpoints | “Checkpoint = state + Kafka offset. Replay the rest” |
+| Processing time only | “Event time, because packets arrive late” |
+
+**Read next:** [Architecture](/docs/04-architecture) · [Reliability](/docs/07-reliability)

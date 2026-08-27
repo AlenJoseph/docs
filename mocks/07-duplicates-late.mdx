@@ -1,0 +1,104 @@
+---
+title: "Mock 7 — Duplicates and late events"
+description: "Two VIDEO_COMPLETED. Then a heartbeat that arrives after complete. Staff engineer."
+sidebarTitle: "7. Duplicates and late"
+---
+
+**Voice:** Staff. Two different bugs. Don’t mix the fixes.
+
+**Time:** 15–20 minutes.
+
+---
+
+## Prompt
+
+> “We see `VIDEO_COMPLETED` twice. Then a `VIDEO_PROGRESS` shows up **after** complete, but its timestamp is 10:03 and complete was 10:05. What do you do?”
+
+---
+
+## Ask this first
+
+1. Same `event_id` twice, or two different ids for one click? *(Both happen in real life.)*
+2. Are we allowed to **reduce** watch time if a late heartbeat is older? *(Define a rule.)*
+
+---
+
+## Say this out loud — two problems
+
+**Problem 1 — duplicates (rewards)**  
+Kafka and Flink will **retry**. Same complete must not give two badges.
+
+- If **same** `event_id`: table `processed_events` — second time is a no-op.
+- If **new** id for the same click: you also need a **business key**, e.g. one completion reward per learner + video.
+
+**Problem 2 — late heartbeat (time)**  
+Arrival order is 10:01 start, 10:05 complete, 10:03 progress.  
+Wall-clock order is wrong. **Event time** is still 10:01 → 10:03 → 10:05.
+
+Use **watermarks** (Flink’s “I think time has moved this far”). Don’t let “last message that arrived” overwrite history blindly.
+
+---
+
+## Draw this
+
+**Duplicates**
+
+```mermaid
+sequenceDiagram
+  participant K as Kafka
+  participant F as Flink
+  participant P as Postgres
+
+  K->>F: COMPLETED id=X
+  F->>P: reward once, remember X
+  K->>F: COMPLETED id=X again
+  F->>P: X already seen stop
+```
+
+**Late event**
+
+```mermaid
+sequenceDiagram
+  participant F as Flink
+  Note over F: Arrives in this order
+  F->>F: 10:01 STARTED
+  F->>F: 10:05 COMPLETED
+  F->>F: 10:03 PROGRESS late
+  Note over F: Event time still 10:03 between start and complete
+```
+
+---
+
+## Simple words
+
+| Term | Meaning |
+|------|---------|
+| **Idempotent** | Doing it twice = doing it once |
+| **Event time** | When it happened on Priya’s clock |
+| **Watermark** | “We probably won’t see anything older than this” — closes windows |
+
+Empty Kafka partition can **stall** watermarks. Fix: treat idle partitions as idle (`withIdleness`) so time still moves.
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="Do we un-complete the video if late progress is 50%?">
+    No. Complete is a fact. Progress can update **max position** or be ignored if after complete — **pick a rule and say it**.
+  </Accordion>
+  <Accordion title="Why not processing time?">
+    Then late progress looks like it happened **after** complete. Windows lie. That’s why this question exists.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+| One hand-wave for both | “Retry ≠ late. Ids vs timestamps.” |
+| “Exactly-once so duplicates never happen” | “Redelivery happens. Sinks must be safe.” |
+
+**Read next:** [ADR-005](/docs/decisions) · [ADR-007](/docs/decisions)

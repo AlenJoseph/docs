@@ -1,0 +1,103 @@
+---
+title: "Mock 1 — How do we know Priya’s progress?"
+description: "Design from the video player to ‘42% through the course’. Head of Engineering."
+sidebarTitle: "1. Progress pipeline"
+---
+
+**Voice:** Head of Engineering. They care *why*, not Flink internals yet.
+
+**Time:** 15–20 minutes.
+
+---
+
+## Prompt
+
+> “Design how we know Priya finished the photosynthesis video and is about 42% through Intro Biology. Start from the player. You have 15 minutes.”
+
+---
+
+## Ask this first (2 min)
+
+Say these out loud before you draw:
+
+1. **What is “progress”?** Percent of required items? Watch time? Last position?
+2. **How fresh?** Same second as play, or a few seconds late is OK?
+3. **Scale?** (Use our numbers: ~10K events/sec at peak — say they are *illustrative*.)
+4. **If we count a video twice, is that bad?** (Yes — rewards.)
+5. **Who reads this?** UI badge and later the copilot — both need a fast “where is she now?”
+
+If they shrug: *“I’ll assume progress is derived from events, a few seconds lag is OK, no double rewards.”*
+
+---
+
+## Say this out loud
+
+**Situation:** Priya hits play. We get lots of small facts (started, heartbeats, paused, completed).  
+**Constraint:** We cannot treat one database row as the only truth — we must replay if processing dies.  
+**Decision:** Player → API → **Kafka** (keep the facts, in order per learner) → **Flink** (turn facts into “42%”) → **Postgres** (the number the UI reads).  
+**Trade-off:** More moving parts than `UPDATE learners SET progress=42`.  
+**Failure:** Flink dies — facts still in Kafka, we catch up.  
+**Measure later:** consumer lag, sink errors.
+
+One sentence they want: *“Progress is not stored as the source of truth. Events are. Progress is a projection.”*
+
+---
+
+## Draw this
+
+```mermaid
+flowchart LR
+  Priya[Priya_player] --> API[API]
+  API --> Catalog[Postgres_catalog]
+  API --> Kafka[Kafka_learning_events]
+  Kafka --> Flink[Flink]
+  Flink --> State[Postgres_learner_state]
+  State --> UI[UI_shows_42_percent]
+```
+
+Walk the boxes:
+
+| Box | One sentence |
+|-----|----------------|
+| Player | Sends named events (`VIDEO_STARTED`, `VIDEO_PROGRESS`, `VIDEO_COMPLETED`) |
+| API | Checks she’s allowed, writes enrollment to Postgres, **publishes** events to Kafka |
+| Kafka | Remembers the facts, **in order for Priya** (`learner_id`) |
+| Flink | Adds watch time, marks video done, computes ~42% |
+| Postgres state | Fast read: “Priya, intro-biology, 42%” |
+
+**Why not simpler:** API writes 42% straight to Postgres.
+
+- Crash mid-write → half-updated
+- Cannot replay
+- Hard to also feed Neo4j / copilot later
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="Why not just UPDATE the row in the API?">
+    Because the API is a bad place for “sum all watch time, ignore duplicates, handle late heartbeats.” Kafka keeps facts. Flink derives. Postgres is the cache of “now.”
+  </Accordion>
+  <Accordion title="The UI is 10 seconds behind. Is that OK?">
+    For a progress bar, yes. Say it. If they wanted “next video in 100ms,” that’s a different design (cache, not this mock).
+  </Accordion>
+  <Accordion title="Where does Neo4j fit?">
+    Not in V1 of this answer. “Completed video” can become a graph edge in V2. Don’t boil the ocean in minute 5.
+  </Accordion>
+  <Accordion title="How do you not double-count complete?">
+    Every event has `event_id`. Flink remembers processed ids. Same complete twice → one reward. Point at [Mock 7](/mocks/07-duplicates-late).
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+| “We put it in a database” | “Facts in Kafka, **derived** percent in Postgres” |
+| Draws 12 boxes immediately | Three boxes, then adds Kafka when they ask “what if Flink dies?” |
+| Never mentions order | “Same learner, one Kafka partition, so started comes before completed” |
+
+**Read next:** [End to end](/docs/00-end-to-end) · [Requirements](/docs/02-requirements)

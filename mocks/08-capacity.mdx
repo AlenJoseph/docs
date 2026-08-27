@@ -1,0 +1,89 @@
+---
+title: "Mock 8 — Size it: 10K events/sec"
+description: "1M registered, 100K DAU, class starts at 9am. Average is a lie. Staff engineer."
+sidebarTitle: "8. Capacity"
+---
+
+**Voice:** Staff. They want **back-of-envelope**, not a spreadsheet.
+
+**Time:** 15–20 minutes.
+
+---
+
+## Prompt
+
+> “1 million registered learners, 100 thousand daily actives. Class starts at 9am. Size Kafka, Flink, and Postgres writes. Average is a lie.”
+
+---
+
+## Ask this first
+
+1. Are these **real ITZA numbers**? *(No. Say **illustrative** every time.)*
+2. Events per session? *(We used ~100 because of video heartbeats.)*
+3. Peak vs average? *(Assume peak ~10× average, design ~10K/sec.)*
+
+---
+
+## Say this out loud (the math)
+
+Write it as you speak:
+
+- 100K DAU × 5 sessions/day ≈ **500K sessions/day**
+- 500K × 100 events ≈ **50 million events/day**
+- 50M / 86,400 ≈ **~580 events/sec average**
+- Peak 10× ≈ **~5,800/sec**
+- Headroom → design around **10,000/sec**
+
+**Average hides 9am.** Everyone hits play together. That’s a **thundering herd**.
+
+What 10K/sec means:
+
+| Piece | Think about |
+|-------|-------------|
+| Kafka | Enough partitions for Flink to scale; disk = rate × retention × copies |
+| Flink | Parallelism cannot exceed useful partitions on the source |
+| Postgres | Don’t write a full row for **every** heartbeat — batch or fold in Flink first |
+| Hot key | One famous lesson still hammers one partition |
+
+---
+
+## Draw this
+
+```mermaid
+flowchart TB
+  DAU[100K_DAU] --> Sess[500K_sessions]
+  Sess --> Ev[50M_events_day]
+  Ev --> Avg[about_580_per_sec]
+  Avg --> Peak[times_10]
+  Peak --> Design[design_10K_per_sec]
+  Design --> Kafka
+  Design --> Flink
+  Design --> PG[Postgres_upserts]
+```
+
+---
+
+## They will push you
+
+<AccordionGroup>
+  <Accordion title="Prove 100 events per session">
+    Heartbeat every few seconds in a 10-minute video **is** dozens of events. If they hate that, reduce client tick rate — that’s a product knob.
+  </Accordion>
+  <Accordion title="Postgres will melt">
+    Agree if you upsert on every tick. Mitigation: Flink emits state every N seconds or on complete/pause. **Say that before they do.**
+  </Accordion>
+  <Accordion title="Cost of the LLM at 10K/sec">
+    Trap. Events are not LLM calls. Copilot is rare. Don’t size GPUs from Kafka rate.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Weak vs strong
+
+| Weak | Strong |
+|------|--------|
+| “We’ll use the cloud, it scales” | Shows **580 vs 10K** and the 9am spike |
+| Sizes LLM from event rate | Separates **pipeline QPS** vs **chat QPS** |
+
+**Read next:** [Capacity](/docs/06-capacity)
